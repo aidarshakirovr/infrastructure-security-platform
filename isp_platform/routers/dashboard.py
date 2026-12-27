@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy.orm import Session
-
 from linux_audit.checks.registry import load_checks
+from sqlalchemy.orm import Session
 
 from isp_platform.database import get_db
 from isp_platform.schemas import CheckCatalogItemOut, DashboardStatsOut

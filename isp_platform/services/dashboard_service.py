@@ -5,13 +5,12 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
+from linux_audit.checks.registry import load_checks
+from linux_audit.models import Status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
-from linux_audit.checks.registry import load_checks
-from linux_audit.models import Status
-
-from isp_platform.models import DriftEvent, Finding, PolicyException, Scan, Server
+from isp_platform.models import DriftEvent, PolicyException, Scan, Server
 from isp_platform.schemas import DashboardStatsOut, ServerSummaryOut
 from isp_platform.services.audit_service import (
     compute_effective_score_for_findings,

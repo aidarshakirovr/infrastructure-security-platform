@@ -22,18 +22,17 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from demo.build_fixtures import build_common
 from linux_audit.engine import run_scan
 from linux_audit.host import Host
 from linux_audit.models import Report, compute_score, count_statuses
 
+from demo.build_fixtures import build_common
 from isp_platform.database import SessionLocal, init_db
 from isp_platform.models import DriftEvent, Finding, PolicyException, Scan, Server
 from isp_platform.schemas import PolicyExceptionCreate, ServerMetadata
 from isp_platform.services.audit_service import ingest_report
 from isp_platform.services.dashboard_service import get_dashboard_stats
 from isp_platform.services.exception_service import create_exception
-
 
 DEMO_FLEET = [
     ("core-pay-01.prod", "production", "payment-core", "Ubuntu 24.04 LTS", "10.20.1.11", 0, 2),

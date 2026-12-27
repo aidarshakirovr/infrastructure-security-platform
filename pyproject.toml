@@ -1,0 +1,46 @@
+[project]
+name = "infrastructure-security-platform"
+version = "1.0.0"
+description = "Веб-платформа контроля защищённости Linux-инфраструктуры поверх linux-audit"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "S"]
+ignore = [
+    "B008",  # FastAPI Depends()/Query() in function defaults
+    "E501",  # длинные русскоязычные строки и описания проверок
+    "S101",  # assert в тестах
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402", "S101", "S105", "S106", "S603", "S607"]
+"scripts/*" = ["E402", "S105", "S106", "S603", "S607"]
+"alembic/*" = ["E402", "F401"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = false
+warn_unused_ignores = true
+ignore_missing_imports = true
+check_untyped_defs = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = [
+    "error::DeprecationWarning",
+]
+
+[tool.coverage.run]
+source = ["isp_platform"]
+omit = ["isp_platform/static/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false

@@ -5,39 +5,15 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.orm import sessionmaker
-
 from linux_audit.engine import run_scan
 from linux_audit.host import Host
 
 from isp_platform.config import settings
-from isp_platform.database import Base, get_db
-from isp_platform.main import create_app
-from tests.test_platform_api import make_test_engine
 
 TOKEN = "test-token-0123456789"
 
 
-@pytest.fixture()
-def client():
-    engine = make_test_engine()
-    Base.metadata.create_all(bind=engine)
-    TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
-    app = create_app()
-
-    def override_get_db():
-        db = TestingSessionLocal()
-        try:
-            yield db
-        finally:
-            db.close()
-
-    app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as tc:
-        yield tc
-    Base.metadata.drop_all(bind=engine)
 
 
 def _ingest_payload(fixture_root: Path):

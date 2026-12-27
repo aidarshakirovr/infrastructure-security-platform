@@ -9,54 +9,14 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
-
 from linux_audit.engine import run_scan
 from linux_audit.host import Host
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
-from isp_platform import models  # noqa: F401  (регистрация таблиц в Base.metadata)
+from isp_platform import models
 from isp_platform.database import Base, get_db
-from isp_platform.main import create_app
-
-
-
-def make_test_engine():
-    """SQLite in-memory по умолчанию; PostgreSQL, если задан ISP_TEST_DATABASE_URL (CI)."""
-    url = os.environ.get("ISP_TEST_DATABASE_URL", "").strip()
-    if url and not url.startswith("sqlite"):
-        engine = create_engine(url, pool_pre_ping=True)
-        Base.metadata.drop_all(bind=engine)
-        return engine
-    return create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-
-
-@pytest.fixture()
-def client():
-    engine = make_test_engine()
-    Base.metadata.create_all(bind=engine)
-    TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
-
-    app = create_app()
-
-    def override_get_db():
-        db = TestingSessionLocal()
-        try:
-            yield db
-        finally:
-            db.close()
-
-    app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as tc:
-        yield tc
-    Base.metadata.drop_all(bind=engine)
 
 
 def test_health_and_dashboard_html(client: TestClient):

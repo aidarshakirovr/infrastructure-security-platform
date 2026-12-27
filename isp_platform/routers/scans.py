@@ -5,10 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from linux_audit.models import SEVERITY_ORDER, Status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
-
-from linux_audit.models import SEVERITY_ORDER, Status
 
 from isp_platform.auth import require_api_token
 from isp_platform.config import settings

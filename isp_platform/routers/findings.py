@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
+from linux_audit.models import SEVERITY_ORDER
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
-
-from linux_audit.models import SEVERITY_ORDER
 
 from isp_platform.database import get_db
 from isp_platform.models import Scan, Server

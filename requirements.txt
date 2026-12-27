@@ -1,13 +1,16 @@
-fastapi==0.115.6
-uvicorn[standard]==0.34.0
+fastapi==0.169.0
+uvicorn[standard]==0.48.0
 sqlalchemy==2.0.36
 psycopg[binary]==3.2.3
+alembic==1.20.1
 pydantic==2.10.4
 pydantic-settings==2.7.0
-python-multipart==0.0.20
+python-multipart==0.0.37
 httpx==0.28.1
-pytest==8.3.4
+httpx2==2.18.2
+pytest==9.2.0
 pyyaml==6.0.2
-# Движок linux-audit как версионированная зависимость (релизный тег v1.0.0).
-# Архив тега с GitHub: git в окружении не нужен (в том числе в образе python:3.12-slim).
-linux-audit @ https://github.com/aidarshakirovr/linux-audit/archive/refs/tags/v1.0.0.tar.gz
+# Движок linux-audit как версионированная зависимость (релизный тег v1.0.0) с проверкой SHA-256.
+# Примечание: GitHub-архивы /archive/refs/tags/*.tar.gz формируются динамически; после публикации
+# GitHub Release v1.0.0 рекомендуется прикрепить wheel-артефакт и переключить ссылку на него.
+linux-audit @ https://github.com/aidarshakirovr/linux-audit/archive/refs/tags/v1.0.0.tar.gz#sha256=105b3142e0174f1451f46f36e2724abff54c666f9d6991cd80a533acfb311c7d

@@ -6,15 +6,16 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
-
 from linux_audit.engine import run_scan
 from linux_audit.host import Host
 from linux_audit.models import CheckResult, Report, Severity, Status, compute_score, count_statuses
 from linux_audit.reports.diff import diff_reports
 from linux_audit.reports.json_report import report_from_dict
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
+from isp_platform.config import settings
 from isp_platform.models import DriftEvent, Finding, Scan, Server
 from isp_platform.schemas import (
     DriftEventOut,
@@ -25,6 +26,32 @@ from isp_platform.schemas import (
     ServerMetadata,
 )
 from isp_platform.services.exception_service import ensure_utc, find_waiver, get_active_exception_lookup
+
+_VALID_STATUSES = {s.value for s in Status}
+_VALID_SEVERITIES = {s.value for s in Severity}
+
+
+def _validate_report_dict(report_data: dict[str, Any]) -> None:
+    if not isinstance(report_data, dict):
+        raise ValueError("Отчёт linux-audit должен быть JSON-объектом")
+    results = report_data.get("results")
+    if not isinstance(results, list) or not results:
+        raise ValueError("Отчёт linux-audit не содержит результатов проверок (results пуст)")
+    max_results = settings.max_report_results
+    if max_results > 0 and len(results) > max_results:
+        raise ValueError(f"Отчёт содержит слишком много проверок ({len(results)} > {max_results})")
+    for idx, item in enumerate(results):
+        if not isinstance(item, dict):
+            raise ValueError(f"Элемент results[{idx}] должен быть JSON-объектом")
+        check_id = item.get("id")
+        if not isinstance(check_id, str) or not check_id.strip():
+            raise ValueError(f"Элемент results[{idx}] не содержит корректного идентификатора id")
+        status_val = item.get("status")
+        if not isinstance(status_val, str) or status_val not in _VALID_STATUSES:
+            raise ValueError(f"Элемент results[{idx}] содержит недопустимый status: {status_val!r}")
+        sev_val = item.get("severity", "medium")
+        if not isinstance(sev_val, str) or sev_val not in _VALID_SEVERITIES:
+            raise ValueError(f"Элемент results[{idx}] содержит недопустимую severity: {sev_val!r}")
 
 
 def _finding_to_check_result(f: Finding) -> CheckResult:
@@ -144,10 +171,23 @@ def serialize_drift(d: DriftEvent, server_map: dict[int, str]) -> DriftEventOut:
     )
 
 
+def _apply_server_meta(srv: Server, meta: ServerMetadata) -> None:
+    if meta.environment:
+        srv.environment = meta.environment
+    if meta.role:
+        srv.role = meta.role
+    if meta.os_name:
+        srv.os_name = meta.os_name
+    if meta.ip_address is not None:
+        srv.ip_address = meta.ip_address
+    if meta.tags:
+        srv.tags = meta.tags
+
+
 def _get_or_create_server(db: Session, hostname: str, meta: ServerMetadata | None) -> Server:
     srv = db.scalar(select(Server).where(Server.hostname == hostname))
     if srv is None:
-        srv = Server(
+        candidate = Server(
             hostname=hostname,
             environment=meta.environment if meta else "production",
             role=meta.role if meta else "linux-server",
@@ -155,19 +195,17 @@ def _get_or_create_server(db: Session, hostname: str, meta: ServerMetadata | Non
             ip_address=meta.ip_address if meta else None,
             tags=meta.tags if meta else "",
         )
-        db.add(srv)
-        db.flush()
-    elif meta is not None:
-        if meta.environment:
-            srv.environment = meta.environment
-        if meta.role:
-            srv.role = meta.role
-        if meta.os_name:
-            srv.os_name = meta.os_name
-        if meta.ip_address is not None:
-            srv.ip_address = meta.ip_address
-        if meta.tags:
-            srv.tags = meta.tags
+        try:
+            with db.begin_nested():
+                db.add(candidate)
+                db.flush()
+            return candidate
+        except IntegrityError:
+            srv = db.scalar(select(Server).where(Server.hostname == hostname))
+            if srv is None:
+                raise
+    if meta is not None:
+        _apply_server_meta(srv, meta)
     return srv
 
 
@@ -179,9 +217,16 @@ def ingest_report(
     is_demo: bool = False,
 ) -> ScanSummaryOut:
     """Сохраняет отчёт linux-audit в БД и вычисляет дрейф относительно предыдущего скана."""
-    report = report_data if isinstance(report_data, Report) else report_from_dict(report_data)
-    if not report.results:
-        raise ValueError("Отчёт linux-audit не содержит результатов проверок (results пуст)")
+    if isinstance(report_data, Report):
+        report = report_data
+        if not report.results:
+            raise ValueError("Отчёт linux-audit не содержит результатов проверок (results пуст)")
+    else:
+        _validate_report_dict(report_data)
+        try:
+            report = report_from_dict(report_data)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Некорректный формат отчёта linux-audit: {exc}") from exc
 
     hostname = (server_meta.hostname if server_meta and server_meta.hostname else report.hostname) or "unknown-host"
     scan_ts = ensure_utc(scanned_at) if scanned_at else datetime.now(timezone.utc)

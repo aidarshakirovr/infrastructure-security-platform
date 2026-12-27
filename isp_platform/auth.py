@@ -8,7 +8,7 @@ from fastapi import HTTPException, Request, status
 
 from isp_platform.config import settings
 
-TOKEN_HEADER = "X-API-Token"
+TOKEN_HEADER = "X-API-Token"  # noqa: S105
 _PRODUCTION_ENVS = {"production", "prod"}
 
 

@@ -10,3 +10,7 @@ __pycache__/
 *.sqlite
 *.sqlite3
 demo/fixtures/
+.coverage
+coverage.xml
+backups/
+sbom-*.json
