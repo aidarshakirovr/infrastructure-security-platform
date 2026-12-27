@@ -115,7 +115,7 @@ jobs:
           format: table
           severity: CRITICAL,HIGH
           ignore-unfixed: true
-          exit-code: "0"
+          exit-code: "1"
       - name: Generate CycloneDX SBOM with Syft
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
@@ -162,5 +162,22 @@ jobs:
           done
           curl -fsS -D - http://127.0.0.1:8000/health | grep -i "x-content-type-options: nosniff"
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8000/api/v1/scans/ingest -H 'Content-Type: application/json' -d '{}')" = "401"
-          docker inspect --format '{{.State.Health.Status}}' isp-app || true
+          status=""
+          for i in $(seq 1 30); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' isp-app)"
+            echo "docker health: $status"
+            if [ "$status" = "healthy" ]; then break; fi
+            sleep 2
+          done
+          test "$status" = "healthy"
           docker logs isp-app
+      - name: Verify Alembic migrations applied by the container
+        run: |
+          python - <<'PY'
+          import psycopg
+
+          with psycopg.connect("postgresql://isp_user:isp_ci_password@127.0.0.1:5432/isp_db") as conn:
+              version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+          print("alembic_version:", version)
+          assert version == "0003_v1_2_scheduler_integrations", version
+          PY
