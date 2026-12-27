@@ -35,7 +35,7 @@ demo reports:
 	$(PYTHON) -m linux_audit diff docs/proof/vulnerable.json docs/proof/hardened.json --html docs/proof/diff.html
 
 isp-seed:
-	$(PYTHON) scripts/seed_demo.py --reset
+	$(PYTHON) scripts/seed_demo.py
 
 isp-run:
 	uvicorn isp_platform.main:app --host 127.0.0.1 --port 8000 --reload

@@ -102,6 +102,9 @@ def seed(reset: bool = False) -> None:
     now = datetime.now(timezone.utc)
     db = SessionLocal()
     try:
+        if reset and db.query(Scan).filter(Scan.is_demo.is_(False)).count() > 0:
+            print("В БД есть реальные проверки. --reset отменён, данные не изменены.")
+            return
         if reset:
             db.query(DriftEvent).delete()
             db.query(Finding).delete()
