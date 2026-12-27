@@ -1,0 +1,78 @@
+{
+  "realm": "isp",
+  "enabled": true,
+  "displayName": "Infrastructure Security Platform",
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "accessTokenLifespan": 1800,
+  "ssoSessionIdleTimeout": 1800,
+  "ssoSessionMaxLifespan": 36000,
+  "roles": {
+    "realm": [
+      {
+        "name": "administrator",
+        "description": "Administrator — full platform management"
+      },
+      {
+        "name": "security_analyst",
+        "description": "Security Analyst — triage findings and manage exceptions"
+      },
+      {
+        "name": "security_auditor",
+        "description": "Security Auditor — read-only history, audit log, and exports"
+      },
+      {
+        "name": "read_only",
+        "description": "Read Only — view permitted data without modifications or exports"
+      },
+      {
+        "name": "infrastructure_owner",
+        "description": "Infrastructure Owner — scoped to assigned servers"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "isp-platform",
+      "name": "Infrastructure Security Platform",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "implicitFlowEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [
+        "http://127.0.0.1:8000/api/v1/auth/oidc/callback",
+        "http://localhost:8000/api/v1/auth/oidc/callback",
+        "http://127.0.0.1:*/api/v1/auth/oidc/callback"
+      ],
+      "webOrigins": [
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "+"
+      ],
+      "attributes": {
+        "post.logout.redirect.uris": "http://127.0.0.1:8000/*##http://localhost:8000/*"
+      },
+      "protocolMappers": [
+        {
+          "name": "realm-roles-id-token",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "consentRequired": false,
+          "config": {
+            "multivalued": "true",
+            "userinfo.token.claim": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "claim.name": "realm_access.roles",
+            "jsonType.label": "String"
+          }
+        }
+      ]
+    }
+  ]
+}

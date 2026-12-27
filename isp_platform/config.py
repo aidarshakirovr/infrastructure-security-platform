@@ -20,10 +20,34 @@ class Settings(BaseSettings):
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     allow_local_scan: bool = True
-    # Токен для операций записи (ingest, run, исключения). Пусто = без токена вне production.
+    # Bootstrap / сервисный токен для операций записи (и для администрирования при запуске).
+    # Пусто = без токена вне production (если не включены OIDC_ENABLED / AUTH_REQUIRED).
     isp_api_token: str = ""
     # Автосоздание таблиц при старте (для SQLite/dev). В Docker/production используются миграции Alembic.
     auto_create_tables: bool = True
+
+    # Аутентификация, сессии и Keycloak OIDC
+    auth_required: bool = False
+    local_auth_enabled: bool = True
+    session_cookie_name: str = "isp_session"
+    session_cookie_secure: bool = False
+    session_ttl_minutes: int = 60
+
+    oidc_enabled: bool = False
+    oidc_issuer_url: str = ""
+    oidc_internal_issuer_url: str = ""
+    oidc_client_id: str = "isp-platform"
+    oidc_client_secret: str = ""
+    oidc_redirect_uri: str = "http://127.0.0.1:8000/api/v1/auth/oidc/callback"
+    oidc_scopes: str = "openid profile email roles"
+
+    # SLA и уведомления по умолчанию (переопределяются в БД через таблицу sla_policies)
+    default_sla_critical_hours: int = 24
+    default_sla_high_hours: int = 168
+    default_sla_medium_hours: int = 720
+    default_sla_low_hours: int = 2160
+    default_escalation_manager: str = "sec-lead@example.local"
+    default_exception_reminder_hours: int = 72
 
     # Безопасность HTTP / API
     cors_allow_origins: str = "http://127.0.0.1:8000,http://localhost:8000"
@@ -38,6 +62,10 @@ class Settings(BaseSettings):
         origins = [item.strip() for item in self.cors_allow_origins.split(",") if item.strip()]
         # Никогда не разрешаем wildcard вместе с credentials
         return [o for o in origins if o != "*"]
+
+    @property
+    def effective_oidc_internal_issuer(self) -> str:
+        return (self.oidc_internal_issuer_url or self.oidc_issuer_url).rstrip("/")
 
     def redacted_database_url(self) -> str:
         """Возвращает DATABASE_URL со скрытым паролем для безопасного логирования."""

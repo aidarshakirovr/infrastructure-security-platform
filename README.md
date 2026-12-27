@@ -1,7 +1,7 @@
 # Infrastructure Security Platform
 
 [![CI](https://github.com/aidarshakirovr/infrastructure-security-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/aidarshakirovr/infrastructure-security-platform/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-1.0.0-blue)
+![Version](https://img.shields.io/badge/version-1.1.0-blue)
 ![Python](https://img.shields.io/badge/python-3.12+-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -32,6 +32,56 @@ flowchart LR
 **Где проверяются права:**
 - Все изменяющие эндпоинты (`POST /api/v1/scans/ingest`, `POST /api/v1/scans/run`, `POST/PATCH/DELETE /api/v1/exceptions`) защищены зависимостью `require_api_token` (`X-API-Token` или `Authorization: Bearer`). В `APP_ENV=production` без заданного `ISP_API_TOKEN` запись заблокирована (`503`).
 - В v1.0 чтение (`GET`) открыто для локального стенда или работы за корпоративным reverse proxy; ролевой доступ (RBAC / Keycloak) и проверка прав на каждый сервер запланированы на этап v1.1.
+
+---
+
+
+---
+
+## Возможности v1.1: RBAC, Keycloak OIDC, журнал действий, SLA и согласование исключений
+
+### Ролевая модель доступа (RBAC)
+
+Права проверяются на каждое действие и каждый сервер в REST API; веб-панель скрывает недоступные операции.
+
+| Роль | Область видимости | Основные возможности |
+|---|---|---|
+| **Administrator** (`administrator`) | Все серверы | Управление пользователями, ролями, привязкой серверов, сервисными учётками, политикой SLA и всеми данными. |
+| **Security Analyst** (`security_analyst`) | Все серверы | Разбор нарушений, запуск и загрузка сканов, согласование/отклонение/отзыв чужих заявок на исключения, экспорт, чтение журнала действий. |
+| **Security Auditor** (`security_auditor`) | Все серверы | Только чтение истории, нарушений, дрейфа, исключений и журнала действий, а также экспорт отчётов (JSON/CSV). |
+| **Read Only** (`read_only`) | Разрешённые серверы | Просмотр разрешённых данных без изменений и без экспорта. |
+| **Infrastructure Owner** (`infrastructure_owner`) | Только закреплённые серверы | Работа только со своими серверами в поиске, истории, дашборде, дрейфе и выгрузках; доступ к чужому серверу возвращает `403` без раскрытия данных. Может переводить задачи в работу и подавать заявки на исключения (без права согласования). |
+
+### Вход в систему, Keycloak OIDC и режимы работы
+
+- **Быстрый локальный старт (по умолчанию, `OIDC_ENABLED=false`, `AUTH_REQUIRED=false`):** `ISP_API_TOKEN` продолжает работать как bootstrap/сервисный токен для операций записи; локальная разработка без токена остаётся доступной.
+- **Строгий режим и Keycloak OIDC (`OIDC_ENABLED=true` или `AUTH_REQUIRED=true`):** все операции чтения и записи требуют аутентификации (HttpOnly-сессия, OIDC Bearer JWT, сервисный токен или `ISP_API_TOKEN`).
+- **Опциональный профиль Docker Compose `keycloak`:**
+  ```bash
+  # Задайте KEYCLOAK_ADMIN_PASSWORD и POSTGRES_PASSWORD в .env (см. .env.example)
+  docker compose --profile keycloak up -d --build
+  ```
+  При запуске автоматически импортируется realm `isp` из `keycloak/realm-isp.json` с 5 ролями RBAC и клиентом `isp-platform` (без зашитых секретов). Поддерживаются срок действия сессии (`SESSION_TTL_MINUTES`), выход из системы (`POST /api/v1/auth/logout`) и немедленный отзыв сессий администратором (`POST /api/v1/admin/users/{id}/revoke-sessions`).
+- **Сервисные учётные записи (`/api/v1/admin/service-accounts`):** отдельная запись для каждой интеграции с минимальными правами (например, `ansible-collector` только со scope `scans:ingest`). Токены хранятся в БД в виде SHA-256 хеша и показываются один раз при создании.
+
+### Журнал действий (Audit Log)
+
+- Append-only журнал (`GET /api/v1/audit-log`; `POST`/`PUT`/`PATCH`/`DELETE` запрещены — HTTP 405).
+- Фиксирует входы (успешные и неудачные), выходы, создание и изменение пользователей и ролей, сервисные учётки, запуск и загрузку сканов, экспорт отчётов, полный цикл исключений и изменения политики SLA.
+- Каждое событие содержит время в UTC, `actor_id`, `actor_role`, `action`, `object_type`, `object_id`, `result`, `request_id` (`X-Request-ID`) и очищенные от секретов детали.
+
+### Жизненный цикл нарушений и SLA
+
+- Статус задачи (`FindingCase`) хранится отдельно от результата проверки (`Finding`): `Open` → `In Progress` (при назначении исполнителя с комментарием) → `Pending Verification` → `Resolved` (только после подтверждения `PASS`), а также `Accepted Risk`, `False Positive` (обязательна причина и автор) и `Reopened` (при повторном `FAIL` с сохранением всей истории).
+- Настраиваемая политика SLA (`GET/PUT /api/v1/policies/sla`): по умолчанию `Critical` — 24 часа, `High` — 7 дней, `Medium` — 30 дней, `Low` — 90 дней.
+- Просроченные задачи (`GET /api/v1/findings/overdue`) и проверка эскалаций (`POST /api/v1/findings/sla/check`) фиксируют уведомления владельцу и эскалацию ответственному руководителю в `notification_events` (внешние каналы доставки планируются в v1.2).
+
+### Согласование исключений из политик
+
+- Заявка включает владельца ресурса, сервер, проверку, обоснование, компенсирующие меры, ссылку на Jira и назначенного согласующего.
+- Самостоятельное согласование собственной заявки запрещено и в интерфейсе, и в API (`403 Forbidden` + запись `denied` в аудит-логе).
+- Автоматическое истечение срока (`sync_exception_expirations`) прекращает действие исключения и возвращает сохраняющееся `FAIL`/`WARN`-нарушение в `Reopened`, а заблаговременные напоминания фиксируются для владельца и согласующего.
+- В интерфейсе и API раздельно отображаются **фактический результат аудита** (`raw_score` / `raw_compliance_pct`) и **соответствие политике с учётом принятых рисков** (`effective_score` / `compliance_pct`).
 
 ---
 

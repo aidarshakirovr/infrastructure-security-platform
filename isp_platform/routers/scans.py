@@ -1,31 +1,23 @@
-"""Приём отчётов linux-audit, запуск проверок, история, diff и рекомендации."""
+"""Приём отчётов linux-audit (ingest) и запуск локального сканирования с RBAC и журналом действий."""
 
 from __future__ import annotations
 
-from pathlib import Path
+import json
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from linux_audit.models import SEVERITY_ORDER, Status
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from isp_platform.auth import require_api_token
+from isp_platform.auth import Principal, assert_server_access, require_permission
 from isp_platform.config import settings
 from isp_platform.database import get_db
-from isp_platform.models import DriftEvent, Scan, Server
-from isp_platform.schemas import (
-    DriftEventOut,
-    LocalScanRunRequest,
-    ScanDetailOut,
-    ScanIngestRequest,
-    ScanSummaryOut,
-)
+from isp_platform.models import Scan, Server
+from isp_platform.schemas import LocalScanRunRequest, ScanDetailOut, ScanIngestRequest, ScanSummaryOut
+from isp_platform.services.audit_log_service import record_audit_event
 from isp_platform.services.audit_service import (
     compute_effective_score_for_findings,
-    get_scan_detail,
     ingest_report,
     run_local_audit_and_ingest,
-    serialize_drift,
     serialize_finding,
 )
 from isp_platform.services.exception_service import ensure_utc, get_active_exception_lookup
@@ -33,105 +25,163 @@ from isp_platform.services.exception_service import ensure_utc, get_active_excep
 router = APIRouter(prefix="/api/v1/scans", tags=["scans"])
 
 
-@router.post("/ingest", response_model=ScanSummaryOut, status_code=201, dependencies=[Depends(require_api_token)])
-def api_ingest_scan(payload: ScanIngestRequest, db: Session = Depends(get_db)) -> ScanSummaryOut:
+@router.post("/ingest", response_model=ScanSummaryOut, status_code=201)
+def ingest_scan_report(
+    payload: ScanIngestRequest,
+    request: Request,
+    principal: Principal = Depends(require_permission("scans:ingest", is_write=True)),
+    db: Session = Depends(get_db),
+) -> ScanSummaryOut:
+    # Если у субъекта ограниченный список серверов, проверяем привязку до загрузки
+    hostname = (
+        payload.server.hostname if payload.server and payload.server.hostname else payload.report.get("hostname")
+    )
+    if principal.is_server_scoped and hostname:
+        existing = db.scalar(select(Server).where(Server.hostname == hostname))
+        if existing is None or not principal.can_access_server(existing.id):
+            record_audit_event(
+                db,
+                actor_id=principal.actor_id,
+                actor_role=principal.role,
+                action="scan.ingest",
+                object_type="server",
+                object_id=str(hostname),
+                result="denied",
+                request=request,
+            )
+            raise HTTPException(status_code=403, detail="Загрузка отчёта для этого сервера запрещена")
+
     try:
-        return ingest_report(
+        res = ingest_report(
             db,
-            report_data=payload.report,
+            payload.report,
             server_meta=payload.server,
             scanned_at=payload.scanned_at,
             is_demo=payload.is_demo,
+            actor_id=principal.actor_id,
         )
     except ValueError as exc:
+        record_audit_event(
+            db,
+            actor_id=principal.actor_id,
+            actor_role=principal.role,
+            action="scan.ingest",
+            object_type="scan",
+            object_id=str(hostname or "unknown"),
+            result="failure",
+            request=request,
+            details={"error": str(exc)},
+        )
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    record_audit_event(
+        db,
+        actor_id=principal.actor_id,
+        actor_role=principal.role,
+        action="scan.ingest",
+        object_type="scan",
+        object_id=str(res.id),
+        result="success",
+        request=request,
+        details={"server_id": res.server_id, "hostname": res.hostname, "raw_score": res.raw_score},
+    )
+    return res
 
-@router.post("/run", response_model=ScanSummaryOut, status_code=201, dependencies=[Depends(require_api_token)])
-def api_run_local_scan(payload: LocalScanRunRequest, db: Session = Depends(get_db)) -> ScanSummaryOut:
-    if not settings.allow_local_scan:
-        raise HTTPException(status_code=403, detail="Локальный запуск проверок отключён настройками")
-    root_path = Path(payload.root)
-    if not root_path.exists() or not root_path.is_dir():
-        raise HTTPException(status_code=400, detail=f"Указанный корень не существует: {payload.root}")
-    try:
-        return run_local_audit_and_ingest(db, payload)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-
-@router.get("", response_model=list[ScanSummaryOut])
-def list_scans(
-    server_id: int | None = Query(default=None),
-    limit: int = Query(default=50, ge=1, le=200),
+@router.post("/run", response_model=ScanSummaryOut, status_code=201)
+def run_local_scan(
+    payload: LocalScanRunRequest,
+    request: Request,
+    principal: Principal = Depends(require_permission("scans:run", is_write=True)),
     db: Session = Depends(get_db),
-) -> list[ScanSummaryOut]:
-    stmt = (
-        select(Scan)
-        .options(selectinload(Scan.findings))
-        .order_by(Scan.scanned_at.desc(), Scan.id.desc())
-        .limit(limit)
-    )
-    if server_id is not None:
-        stmt = stmt.where(Scan.server_id == server_id)
-    scans = db.scalars(stmt).all()
-    servers = {s.id: s.hostname for s in db.scalars(select(Server)).all()}
-    waiver_lookup = get_active_exception_lookup(db)
-
-    scan_ids = [s.id for s in scans]
-    drifts = (
-        db.scalars(select(DriftEvent).where(DriftEvent.curr_scan_id.in_(scan_ids))).all() if scan_ids else []
-    )
-    drift_by_scan: dict[int, dict[str, int]] = {}
-    for d in drifts:
-        bucket = drift_by_scan.setdefault(
-            d.curr_scan_id, {"improved": 0, "regressed": 0, "config_changed": 0, "added": 0, "removed": 0}
+) -> ScanSummaryOut:
+    if not settings.allow_local_scan:
+        raise HTTPException(status_code=403, detail="Локальный запуск сканирования отключён в настройках сервера")
+    try:
+        res = run_local_audit_and_ingest(db, payload, actor_id=principal.actor_id)
+    except ValueError as exc:
+        record_audit_event(
+            db,
+            actor_id=principal.actor_id,
+            actor_role=principal.role,
+            action="scan.run",
+            object_type="scan",
+            object_id=payload.hostname_override or payload.root,
+            result="failure",
+            request=request,
+            details={"error": str(exc)},
         )
-        if d.change_type in bucket:
-            bucket[d.change_type] += 1
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    out: list[ScanSummaryOut] = []
-    for sc in scans:
-        eff_score, waived_count = compute_effective_score_for_findings(sc.findings, waiver_lookup)
-        out.append(
-            ScanSummaryOut(
-                id=sc.id,
-                server_id=sc.server_id,
-                hostname=servers.get(sc.server_id, f"server-{sc.server_id}"),
-                tool=sc.tool,
-                version=sc.version,
-                root=sc.root,
-                generated_at=sc.generated_at,
-                scanned_at=ensure_utc(sc.scanned_at),
-                raw_score=sc.raw_score,
-                effective_score=eff_score,
-                total_checks=sc.total_checks,
-                pass_count=sc.pass_count,
-                fail_count=sc.fail_count,
-                warn_count=sc.warn_count,
-                skip_count=sc.skip_count,
-                waived_count=waived_count,
-                privileged=sc.privileged,
-                is_demo=sc.is_demo,
-                drift_summary=drift_by_scan.get(sc.id, {}),
-            )
-        )
-    return out
+    record_audit_event(
+        db,
+        actor_id=principal.actor_id,
+        actor_role=principal.role,
+        action="scan.run",
+        object_type="scan",
+        object_id=str(res.id),
+        result="success",
+        request=request,
+        details={"server_id": res.server_id, "hostname": res.hostname, "raw_score": res.raw_score},
+    )
+    return res
 
 
 @router.get("/{scan_id}", response_model=ScanDetailOut)
-def read_scan(scan_id: int, db: Session = Depends(get_db)) -> ScanDetailOut:
-    detail = get_scan_detail(db, scan_id)
-    if not detail:
+def get_scan_detail(
+    scan_id: int,
+    request: Request,
+    principal: Principal = Depends(require_permission("servers:read")),
+    db: Session = Depends(get_db),
+) -> ScanDetailOut:
+    scan = db.scalar(select(Scan).options(selectinload(Scan.findings)).where(Scan.id == scan_id))
+    if not scan:
         raise HTTPException(status_code=404, detail="Скан не найден")
-    return detail
+    assert_server_access(principal, scan.server_id, db=db, request=request)
+
+    srv = db.get(Server, scan.server_id)
+    hostname = srv.hostname if srv else f"server-{scan.server_id}"
+    waiver_lookup = get_active_exception_lookup(db)
+    eff_score, waived_count = compute_effective_score_for_findings(scan.findings, waiver_lookup)
+
+    return ScanDetailOut(
+        id=scan.id,
+        server_id=scan.server_id,
+        hostname=hostname,
+        tool=scan.tool,
+        version=scan.version,
+        root=scan.root,
+        generated_at=scan.generated_at,
+        scanned_at=ensure_utc(scan.scanned_at),
+        raw_score=scan.raw_score,
+        effective_score=eff_score,
+        total_checks=scan.total_checks,
+        pass_count=scan.pass_count,
+        fail_count=scan.fail_count,
+        warn_count=scan.warn_count,
+        skip_count=scan.skip_count,
+        waived_count=waived_count,
+        privileged=scan.privileged,
+        is_demo=scan.is_demo,
+        notes=json.loads(scan.notes_json or "[]"),
+        findings=[serialize_finding(f, hostname, waiver_lookup) for f in scan.findings],
+    )
 
 
-@router.get("/{scan_id}/diff", response_model=list[DriftEventOut])
-def read_scan_diff(scan_id: int, db: Session = Depends(get_db)) -> list[DriftEventOut]:
+@router.get("/{scan_id}/diff")
+def read_scan_drift(
+    scan_id: int,
+    request: Request,
+    principal: Principal = Depends(require_permission("drift:read")),
+    db: Session = Depends(get_db),
+):
+    from isp_platform.models import DriftEvent
+    from isp_platform.services.audit_service import serialize_drift
+
     scan = db.get(Scan, scan_id)
     if not scan:
         raise HTTPException(status_code=404, detail="Скан не найден")
+    assert_server_access(principal, scan.server_id, db=db, request=request)
     drifts = db.scalars(
         select(DriftEvent).where(DriftEvent.curr_scan_id == scan_id).order_by(DriftEvent.id.asc())
     ).all()
@@ -140,10 +190,19 @@ def read_scan_diff(scan_id: int, db: Session = Depends(get_db)) -> list[DriftEve
 
 
 @router.get("/{scan_id}/remediation")
-def read_scan_remediation(scan_id: int, db: Session = Depends(get_db)) -> dict:
+def read_scan_remediation(
+    scan_id: int,
+    request: Request,
+    principal: Principal = Depends(require_permission("servers:read")),
+    db: Session = Depends(get_db),
+) -> dict:
+    from linux_audit.models import Status
+
+    sev_order = {"critical": 4, "high": 3, "medium": 2, "low": 1}
     scan = db.scalar(select(Scan).options(selectinload(Scan.findings)).where(Scan.id == scan_id))
     if not scan:
         raise HTTPException(status_code=404, detail="Скан не найден")
+    assert_server_access(principal, scan.server_id, db=db, request=request)
     srv = db.get(Server, scan.server_id)
     hostname = srv.hostname if srv else f"server-{scan.server_id}"
     waiver_lookup = get_active_exception_lookup(db)
@@ -157,7 +216,7 @@ def read_scan_remediation(scan_id: int, db: Session = Depends(get_db)) -> dict:
             continue
         items.append(ser)
 
-    items.sort(key=lambda x: (-SEVERITY_ORDER.get(x.severity, 0), x.check_id))
+    items.sort(key=lambda x: (-sev_order.get(x.severity, 0), x.check_id))
     return {
         "scan_id": scan.id,
         "hostname": hostname,

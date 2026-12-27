@@ -73,6 +73,9 @@ def _isolate_platform_settings():
         settings.max_request_body_bytes,
         settings.max_report_results,
         settings.cors_allow_origins,
+        settings.auth_required,
+        settings.oidc_enabled,
+        settings.local_auth_enabled,
     )
     settings.app_env = "development"
     settings.isp_api_token = ""
@@ -84,6 +87,9 @@ def _isolate_platform_settings():
     settings.max_request_body_bytes = 2_097_152
     settings.max_report_results = 500
     settings.cors_allow_origins = "http://127.0.0.1:8000,http://localhost:8000"
+    settings.auth_required = False
+    settings.oidc_enabled = False
+    settings.local_auth_enabled = True
     rate_limiter.reset()
     try:
         yield
@@ -99,6 +105,9 @@ def _isolate_platform_settings():
             settings.max_request_body_bytes,
             settings.max_report_results,
             settings.cors_allow_origins,
+            settings.auth_required,
+            settings.oidc_enabled,
+            settings.local_auth_enabled,
         ) = saved
         rate_limiter.reset()
 

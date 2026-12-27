@@ -1,11 +1,12 @@
-"""Серверы под контролем и история проверок."""
+"""Серверы под контролем и история проверок (с учётом RBAC и server-level scoping)."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from isp_platform.auth import Principal, assert_server_access, require_permission
 from isp_platform.database import get_db
 from isp_platform.models import DriftEvent, Scan, Server
 from isp_platform.schemas import ScanSummaryOut, ServerSummaryOut
@@ -17,12 +18,23 @@ router = APIRouter(prefix="/api/v1/servers", tags=["servers"])
 
 
 @router.get("", response_model=list[ServerSummaryOut])
-def list_servers(db: Session = Depends(get_db)) -> list[ServerSummaryOut]:
-    return get_server_summaries(db)
+def list_servers(
+    principal: Principal = Depends(require_permission("servers:read")),
+    db: Session = Depends(get_db),
+) -> list[ServerSummaryOut]:
+    return get_server_summaries(db, scoped_server_ids=principal.scoped_server_ids)
 
 
 @router.get("/{server_id}/history", response_model=list[ScanSummaryOut])
-def server_scan_history(server_id: int, db: Session = Depends(get_db)) -> list[ScanSummaryOut]:
+def server_scan_history(
+    server_id: int,
+    request: Request,
+    principal: Principal = Depends(require_permission("servers:read")),
+    db: Session = Depends(get_db),
+) -> list[ScanSummaryOut]:
+    # Сначала проверяем доступ к серверу, чтобы не раскрывать даже факт его существования чужому владельцу
+    assert_server_access(principal, server_id, db=db, request=request)
+
     srv = db.get(Server, server_id)
     if not srv:
         raise HTTPException(status_code=404, detail="Сервер не найден")
@@ -53,7 +65,7 @@ def server_scan_history(server_id: int, db: Session = Depends(get_db)) -> list[S
         out.append(
             ScanSummaryOut(
                 id=sc.id,
-                server_id=srv.id,
+                server_id=sc.server_id,
                 hostname=srv.hostname,
                 tool=sc.tool,
                 version=sc.version,

@@ -1,4 +1,4 @@
-"""Агрегация реальных данных для веб-панели и аналитики."""
+"""Агрегация реальных данных для веб-панели и аналитики (с учётом RBAC и SLA)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from linux_audit.models import Status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
-from isp_platform.models import DriftEvent, PolicyException, Scan, Server
+from isp_platform.models import DriftEvent, FindingCase, PolicyException, Scan, Server
 from isp_platform.schemas import DashboardStatsOut, ServerSummaryOut
 from isp_platform.services.audit_service import (
     compute_effective_score_for_findings,
@@ -22,15 +22,23 @@ from isp_platform.services.exception_service import (
     find_waiver,
     get_active_exception_lookup,
 )
+from isp_platform.services.sla_service import ACTIVE_TASK_STATUSES, is_case_overdue
 
 
-def _latest_scans_by_server(db: Session) -> dict[int, Scan]:
-    """Возвращает последний скан (с предзагруженными findings) для каждого сервера."""
-    all_scans = db.scalars(
+def _latest_scans_by_server(
+    db: Session, scoped_server_ids: frozenset[int] | None = None
+) -> dict[int, Scan]:
+    """Возвращает последний скан (с предзагруженными findings) для каждого разрешённого сервера."""
+    stmt = (
         select(Scan)
         .options(selectinload(Scan.findings))
         .order_by(Scan.scanned_at.desc(), Scan.id.desc())
-    ).all()
+    )
+    if scoped_server_ids is not None:
+        if not scoped_server_ids:
+            return {}
+        stmt = stmt.where(Scan.server_id.in_(scoped_server_ids))
+    all_scans = db.scalars(stmt).all()
     latest: dict[int, Scan] = {}
     for sc in all_scans:
         if sc.server_id not in latest:
@@ -38,21 +46,35 @@ def _latest_scans_by_server(db: Session) -> dict[int, Scan]:
     return latest
 
 
-def get_server_summaries(db: Session) -> list[ServerSummaryOut]:
-    servers = db.scalars(select(Server).order_by(Server.hostname.asc())).all()
+def get_server_summaries(
+    db: Session, scoped_server_ids: frozenset[int] | None = None
+) -> list[ServerSummaryOut]:
+    now = datetime.now(timezone.utc)
+    stmt = select(Server).order_by(Server.hostname.asc())
+    if scoped_server_ids is not None:
+        if not scoped_server_ids:
+            return []
+        stmt = stmt.where(Server.id.in_(scoped_server_ids))
+    servers = db.scalars(stmt).all()
     if not servers:
         return []
 
-    waiver_lookup = get_active_exception_lookup(db)
+    server_ids = {s.id for s in servers}
+    waiver_lookup = get_active_exception_lookup(db, now)
     all_scans = db.scalars(
         select(Scan)
         .options(selectinload(Scan.findings))
+        .where(Scan.server_id.in_(server_ids))
         .order_by(Scan.scanned_at.desc(), Scan.id.desc())
     ).all()
 
     scans_by_server: dict[int, list[Scan]] = defaultdict(list)
     for sc in all_scans:
         scans_by_server[sc.server_id].append(sc)
+
+    cases_by_server: dict[int, list[FindingCase]] = defaultdict(list)
+    for c in db.scalars(select(FindingCase).where(FindingCase.server_id.in_(server_ids))).all():
+        cases_by_server[c.server_id].append(c)
 
     out: list[ServerSummaryOut] = []
     for srv in servers:
@@ -76,6 +98,10 @@ def get_server_summaries(db: Session) -> list[ServerSummaryOut]:
                 prev_eff, _ = compute_effective_score_for_findings(prev.findings, waiver_lookup)
                 score_delta = eff_score - prev_eff
 
+        s_cases = cases_by_server.get(srv.id, [])
+        open_cases = sum(1 for c in s_cases if c.task_status in ACTIVE_TASK_STATUSES)
+        overdue_cases = sum(1 for c in s_cases if is_case_overdue(c, now))
+
         out.append(
             ServerSummaryOut(
                 id=srv.id,
@@ -96,23 +122,59 @@ def get_server_summaries(db: Session) -> list[ServerSummaryOut]:
                 low_open=sev_counts["low"],
                 waived_count=waived_count,
                 score_delta=score_delta,
+                open_cases_count=open_cases,
+                overdue_cases_count=overdue_cases,
             )
         )
     return out
 
 
-def get_dashboard_stats(db: Session) -> DashboardStatsOut:
+def get_dashboard_stats(
+    db: Session, scoped_server_ids: frozenset[int] | None = None
+) -> DashboardStatsOut:
     now = datetime.now(timezone.utc)
     checks_count = len(load_checks())
-    servers = db.scalars(select(Server)).all()
+
+    srv_stmt = select(Server)
+    if scoped_server_ids is not None:
+        if not scoped_server_ids:
+            return DashboardStatsOut(
+                servers_count=0,
+                checks_count=checks_count,
+                compliance_pct=0,
+                raw_compliance_pct=0,
+                critical_findings=0,
+                remediated_findings=0,
+                expired_exceptions=0,
+                active_exceptions=0,
+                pending_exceptions=0,
+                overdue_cases_count=0,
+                open_cases_count=0,
+                total_scans=0,
+                open_findings_by_severity={"critical": 0, "high": 0, "medium": 0, "low": 0},
+                category_compliance=[],
+                recent_drift=[],
+                top_failing_checks=[],
+                has_demo_data=False,
+            )
+        srv_stmt = srv_stmt.where(Server.id.in_(scoped_server_ids))
+    servers = db.scalars(srv_stmt).all()
+    server_ids = {s.id for s in servers}
     server_map = {s.id: s.hostname for s in servers}
-    total_scans = db.scalar(select(func.count(Scan.id))) or 0
-    has_demo_data = bool(db.scalar(select(func.count(Scan.id)).where(Scan.is_demo.is_(True))) or 0)
+
+    scan_count_stmt = select(func.count(Scan.id))
+    demo_count_stmt = select(func.count(Scan.id)).where(Scan.is_demo.is_(True))
+    if scoped_server_ids is not None:
+        scan_count_stmt = scan_count_stmt.where(Scan.server_id.in_(server_ids))
+        demo_count_stmt = demo_count_stmt.where(Scan.server_id.in_(server_ids))
+    total_scans = db.scalar(scan_count_stmt) or 0
+    has_demo_data = bool(db.scalar(demo_count_stmt) or 0)
 
     waiver_lookup = get_active_exception_lookup(db, now)
-    latest_by_server = _latest_scans_by_server(db)
+    latest_by_server = _latest_scans_by_server(db, scoped_server_ids)
 
     scores: list[int] = []
+    raw_scores: list[int] = []
     open_by_sev = {"critical": 0, "high": 0, "medium": 0, "low": 0}
     critical_fail_count = 0
 
@@ -123,6 +185,7 @@ def get_dashboard_stats(db: Session) -> DashboardStatsOut:
     for srv_id, scan in latest_by_server.items():
         eff_score, _waived = compute_effective_score_for_findings(scan.findings, waiver_lookup)
         scores.append(eff_score)
+        raw_scores.append(scan.raw_score)
         for f in scan.findings:
             if f.status == Status.SKIP.value:
                 continue
@@ -141,25 +204,38 @@ def get_dashboard_stats(db: Session) -> DashboardStatsOut:
                     failing_counter[(f.check_id, f.title, f.severity, f.cis)] += 1
 
     compliance_pct = int(round(sum(scores) / len(scores))) if scores else 0
+    raw_compliance_pct = int(round(sum(raw_scores) / len(raw_scores))) if raw_scores else 0
 
-    remediated_findings = (
-        db.scalar(
-            select(func.count(DriftEvent.id)).where(
-                DriftEvent.change_type == "improved",
-                DriftEvent.new_status == Status.PASS.value,
-            )
-        ) or 0
+    rem_stmt = select(func.count(DriftEvent.id)).where(
+        DriftEvent.change_type == "improved",
+        DriftEvent.new_status == Status.PASS.value,
     )
+    if scoped_server_ids is not None:
+        rem_stmt = rem_stmt.where(DriftEvent.server_id.in_(server_ids))
+    remediated_findings = db.scalar(rem_stmt) or 0
 
-    all_exceptions = db.scalars(select(PolicyException)).all()
+    exc_stmt = select(PolicyException)
+    if scoped_server_ids is not None:
+        exc_stmt = exc_stmt.where(PolicyException.server_id.in_(server_ids))
+    all_exceptions = db.scalars(exc_stmt).all()
     expired_exceptions = 0
     active_exceptions = 0
+    pending_exceptions = 0
     for exc in all_exceptions:
         st = compute_effective_state(exc, now)
         if st == "expired":
             expired_exceptions += 1
         elif st == "active":
             active_exceptions += 1
+        elif st == "pending":
+            pending_exceptions += 1
+
+    case_stmt = select(FindingCase)
+    if scoped_server_ids is not None:
+        case_stmt = case_stmt.where(FindingCase.server_id.in_(server_ids))
+    all_cases = db.scalars(case_stmt).all()
+    open_cases_count = sum(1 for c in all_cases if c.task_status in ACTIVE_TASK_STATUSES)
+    overdue_cases_count = sum(1 for c in all_cases if is_case_overdue(c, now))
 
     category_compliance = []
     for cat in sorted(cat_total.keys()):
@@ -169,9 +245,15 @@ def get_dashboard_stats(db: Session) -> DashboardStatsOut:
         category_compliance.append({"category": cat, "passed": passed, "total": tot, "compliance_pct": pct})
     category_compliance.sort(key=lambda x: (x["compliance_pct"], x["category"]))
 
-    recent_drift_rows = db.scalars(
-        select(DriftEvent).order_by(DriftEvent.detected_at.desc(), DriftEvent.id.desc()).limit(15)
-    ).all()
+    drift_stmt = select(DriftEvent).order_by(DriftEvent.detected_at.desc(), DriftEvent.id.desc()).limit(15)
+    if scoped_server_ids is not None:
+        drift_stmt = (
+            select(DriftEvent)
+            .where(DriftEvent.server_id.in_(server_ids))
+            .order_by(DriftEvent.detected_at.desc(), DriftEvent.id.desc())
+            .limit(15)
+        )
+    recent_drift_rows = db.scalars(drift_stmt).all()
     recent_drift = [serialize_drift(d, server_map) for d in recent_drift_rows]
 
     top_failing_checks = [
@@ -183,10 +265,14 @@ def get_dashboard_stats(db: Session) -> DashboardStatsOut:
         servers_count=len(servers),
         checks_count=checks_count,
         compliance_pct=compliance_pct,
+        raw_compliance_pct=raw_compliance_pct,
         critical_findings=critical_fail_count,
         remediated_findings=int(remediated_findings),
         expired_exceptions=expired_exceptions,
         active_exceptions=active_exceptions,
+        pending_exceptions=pending_exceptions,
+        overdue_cases_count=overdue_cases_count,
+        open_cases_count=open_cases_count,
         total_scans=int(total_scans),
         open_findings_by_severity=open_by_sev,
         category_compliance=category_compliance,

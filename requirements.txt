@@ -8,6 +8,8 @@ pydantic-settings==2.7.0
 python-multipart==0.0.37
 httpx==0.28.1
 httpx2==2.18.2
+PyJWT==2.15.1
+cryptography==51.0.1
 pytest==9.2.0
 pyyaml==6.0.2
 # Движок linux-audit как версионированная зависимость (релизный тег v1.0.0) с проверкой SHA-256.

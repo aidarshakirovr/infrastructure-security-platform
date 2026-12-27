@@ -1,4 +1,4 @@
-"""Middleware безопасности HTTP/API: лимиты размера, rate limiting, заголовки, маскирование секретов."""
+"""Middleware безопасности HTTP/API: Request-ID, лимиты размера, rate limiting, заголовки, маскирование секретов."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
 
 from fastapi import Request
@@ -18,7 +19,7 @@ from isp_platform.config import settings
 _WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _DOCS_PATHS = {"/docs", "/redoc", "/openapi.json"}
 _SECRET_RE = re.compile(
-    r'(?i)(authorization|x-api-token|isp_api_token|password|passwd|secret)([:=\s]+)([^\s,;"\x27]+)'
+    r'(?i)(authorization|x-api-token|isp_api_token|password|passwd|secret|client_secret|id_token|access_token)([:=\s]+)([^\s,;"\x27]+)'
 )
 
 
@@ -29,6 +30,21 @@ class SecretMaskingFilter(logging.Filter):
         if isinstance(record.msg, str):
             record.msg = _SECRET_RE.sub(r"\1\2***", record.msg)
         return True
+
+
+class RequestIdMiddleware(BaseHTTPMiddleware):
+    """Присваивает каждому HTTP-запросу уникальный X-Request-ID для корреляции в журнале действий."""
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        incoming = request.headers.get("X-Request-ID", "").strip()
+        if incoming and len(incoming) <= 64 and re.fullmatch(r"[A-Za-z0-9._-]+", incoming):
+            req_id = incoming
+        else:
+            req_id = uuid.uuid4().hex
+        request.state.request_id = req_id
+        response = await call_next(request)
+        response.headers.setdefault("X-Request-ID", req_id)
+        return response
 
 
 class RequestSizeLimitMiddleware(BaseHTTPMiddleware):

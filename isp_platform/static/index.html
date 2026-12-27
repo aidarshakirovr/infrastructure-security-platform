@@ -17,7 +17,10 @@
     </div>
     <div class="topbar-right">
       <span id="demo-badge" class="badge badge-demo hidden" title="В базе присутствуют демонстрационные данные">DEMO-ДАННЫЕ</span>
+      <span id="user-badge" class="badge badge-role">Локальный режим</span>
       <span id="api-status" class="badge badge-ok">API онлайн</span>
+      <button id="btn-login" class="btn btn-primary" type="button">Войти</button>
+      <button id="btn-logout" class="btn btn-secondary hidden" type="button">Выйти</button>
       <button id="btn-token" class="btn btn-secondary" type="button" title="Токен нужен для загрузки отчётов, запуска сканов и управления исключениями">API-токен</button>
       <button id="btn-refresh" class="btn btn-secondary" type="button">Обновить</button>
     </div>
@@ -30,7 +33,8 @@
     <button class="tab" data-tab="drift">Изменения (Drift)</button>
     <button class="tab" data-tab="exceptions">Исключения</button>
     <button class="tab" data-tab="catalog">Каталог CIS</button>
-    <button class="tab" data-tab="ingest">Загрузка / Скан</button>
+    <button class="tab" data-tab="audit-log" data-perm="audit_log:read">Журнал действий</button>
+    <button class="tab" data-tab="ingest" data-perm="scans:ingest">Загрузка / Скан</button>
   </nav>
 
   <main class="container">
@@ -51,11 +55,12 @@
           <div class="kpi-label">Соответствие политикам</div>
           <div class="kpi-value" id="kpi-compliance">—%</div>
           <div class="progress-track"><div id="kpi-compliance-bar" class="progress-fill" style="width: 0%"></div></div>
+          <div class="kpi-sub" id="kpi-raw-compliance-sub">Фактический аудит (без исключений): —%</div>
         </div>
         <div class="kpi-card kpi-danger">
           <div class="kpi-label">Критических отклонений</div>
           <div class="kpi-value" id="kpi-critical">—</div>
-          <div class="kpi-sub">Открытых CRITICAL без исключений</div>
+          <div class="kpi-sub" id="kpi-overdue-sub">Просрочено по SLA: —</div>
         </div>
         <div class="kpi-card kpi-success">
           <div class="kpi-label">Устранено нарушений</div>
@@ -197,8 +202,21 @@
             <option value="WAIVED">Под исключением (WAIVED)</option>
             <option value="all">Все статусы</option>
           </select>
+          <select id="filter-task-status">
+            <option value="">Любой статус задачи</option>
+            <option value="open">Open</option>
+            <option value="in_progress">In Progress</option>
+            <option value="pending_verification">Pending Verification</option>
+            <option value="resolved">Resolved</option>
+            <option value="accepted_risk">Accepted Risk</option>
+            <option value="false_positive">False Positive</option>
+            <option value="reopened">Reopened</option>
+          </select>
           <input id="filter-search" type="search" placeholder="Поиск по ID, CIS, серверу, рекомендации..." />
           <button id="btn-apply-findings" class="btn btn-primary" type="button">Применить</button>
+          <button id="btn-overdue-only" class="btn btn-secondary" type="button">Просроченные SLA</button>
+          <button id="btn-check-sla" class="btn btn-secondary" data-perm="findings:triage" type="button">Проверить SLA</button>
+          <button id="btn-export-findings" class="btn btn-secondary" data-perm="exports:read" type="button">Экспорт CSV</button>
         </div>
         <div class="table-wrap">
           <table class="table">
@@ -207,7 +225,7 @@
                 <th>Сервер</th>
                 <th>Проверка / CIS</th>
                 <th>Критичность</th>
-                <th>Статус</th>
+                <th>Проверка / Задача SLA</th>
                 <th>Обнаружено и рекомендация по устранению</th>
                 <th>Действие</th>
               </tr>
@@ -260,8 +278,10 @@
             <div class="filters inline">
               <select id="exc-filter-state">
                 <option value="">Все состояния</option>
+                <option value="pending">Ожидают согласования</option>
                 <option value="active">Действующие</option>
                 <option value="expired">Просроченные</option>
+                <option value="rejected">Отклонённые</option>
                 <option value="revoked">Отозванные</option>
               </select>
               <button id="btn-apply-exc" class="btn btn-secondary" type="button">Показать</button>
@@ -285,9 +305,9 @@
           </div>
         </div>
 
-        <div class="card">
+        <div class="card" id="card-new-exception" data-perm="exceptions:request">
           <div class="card-head">
-            <h2>Новое временное исключение</h2>
+            <h2>Заявка на временное исключение</h2>
           </div>
           <form id="form-exception" class="form">
             <label>
@@ -303,13 +323,31 @@
               <textarea id="exc-reason" rows="3" required placeholder="Временное исключение на период миграции legacy-клиентов..."></textarea>
             </label>
             <label>
-              Согласовал (ФИО / роль)
-              <input id="exc-approved-by" type="text" required placeholder="И. Петров (Security Lead)" />
+              Владелец ресурса
+              <input id="exc-resource-owner" type="text" placeholder="owner / команда сервиса" />
             </label>
             <label>
-              Номер заявки / тикета
-              <input id="exc-ticket" type="text" placeholder="SEC-2026-412" />
+              Назначенный согласующий (username, нельзя указать себя)
+              <input id="exc-approver" type="text" placeholder="analyst" />
             </label>
+            <label>
+              Компенсирующие меры
+              <textarea id="exc-compensating" rows="2" placeholder="Сетевой ACL, мониторинг SIEM, доступ только с бастиона..."></textarea>
+            </label>
+            <label>
+              Согласовал (для быстрого демо-режима без OIDC)
+              <input id="exc-approved-by" type="text" placeholder="Оставьте пустым для заявки на согласование" />
+            </label>
+            <div class="form-row">
+              <label>
+                Номер тикета
+                <input id="exc-ticket" type="text" placeholder="SEC-2026-412" />
+              </label>
+              <label>
+                Ссылка на Jira
+                <input id="exc-jira" type="url" placeholder="https://jira.example.local/browse/SEC-412" />
+              </label>
+            </div>
             <label>
               Срок действия до (UTC)
               <input id="exc-expires" type="datetime-local" required />
@@ -411,10 +449,117 @@
         </div>
       </div>
     </section>
+    <!-- TAB: AUDIT LOG -->
+    <section id="tab-audit-log" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Журнал действий (Audit Log · Append-Only)</h2>
+          <span class="muted" id="audit-count-label"></span>
+        </div>
+        <div class="filters">
+          <input id="audit-filter-actor" type="search" placeholder="Субъект (actor_id)" />
+          <input id="audit-filter-action" type="search" placeholder="Действие (auth.login, exception.*)" />
+          <input id="audit-filter-object" type="search" placeholder="Объект / ID" />
+          <select id="audit-filter-result">
+            <option value="">Любой результат</option>
+            <option value="success">success</option>
+            <option value="failure">failure</option>
+            <option value="denied">denied</option>
+          </select>
+          <input id="audit-filter-reqid" type="search" placeholder="Request ID (корреляция)" />
+          <button id="btn-apply-audit" class="btn btn-primary" type="button">Фильтр</button>
+          <button id="btn-clear-audit" class="btn btn-secondary" type="button">Сброс</button>
+        </div>
+        <div class="table-wrap">
+          <table class="table compact">
+            <thead>
+              <tr>
+                <th>Время (UTC)</th>
+                <th>Субъект / Роль</th>
+                <th>Действие</th>
+                <th>Объект</th>
+                <th>Результат</th>
+                <th>Request ID</th>
+                <th>Детали</th>
+              </tr>
+            </thead>
+            <tbody id="audit-log-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
   </main>
 
+  <!-- MODAL: LOGIN -->
+  <div id="login-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="login-modal-title">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2 id="login-modal-title">Вход в платформу</h2>
+        <button id="btn-close-login" class="btn btn-secondary" type="button">✕</button>
+      </div>
+      <div id="oidc-login-box" class="mb-12 hidden">
+        <button id="btn-oidc-login" class="btn btn-primary full-width" type="button">Войти через Keycloak (OIDC)</button>
+        <p class="muted mt-8">Корпоративная аутентификация по OpenID Connect.</p>
+      </div>
+      <form id="form-login" class="form">
+        <label>
+          Имя пользователя
+          <input id="login-username" type="text" required autocomplete="username" placeholder="admin / analyst / auditor / viewer / owner" />
+        </label>
+        <label>
+          Пароль
+          <input id="login-password" type="password" required autocomplete="current-password" />
+        </label>
+        <button class="btn btn-primary" type="submit">Войти</button>
+        <div id="login-msg" class="form-msg"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: FINDING CASE WORKFLOW -->
+  <div id="case-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="case-modal-title">
+    <div class="modal-card modal-wide">
+      <div class="card-head">
+        <h2 id="case-modal-title">Управление задачей по нарушению</h2>
+        <button id="btn-close-case" class="btn btn-secondary" type="button">✕</button>
+      </div>
+      <div id="case-meta" class="notice"></div>
+      <form id="form-case-update" class="form">
+        <input id="case-id-input" type="hidden" />
+        <div class="form-row">
+          <label>
+            Статус задачи
+            <select id="case-status-input">
+              <option value="open">Open</option>
+              <option value="in_progress">In Progress</option>
+              <option value="pending_verification">Pending Verification</option>
+              <option value="resolved">Resolved (только после PASS)</option>
+              <option value="accepted_risk">Accepted Risk (нужна причина)</option>
+              <option value="false_positive">False Positive (нужна причина)</option>
+              <option value="reopened">Reopened</option>
+            </select>
+          </label>
+          <label>
+            Исполнитель / владелец
+            <input id="case-assignee-input" type="text" placeholder="И. Петров (InfraOps)" />
+          </label>
+        </div>
+        <label>
+          Комментарий / причина решения
+          <textarea id="case-comment-input" rows="2" placeholder="Укажите комментарий по исправлению или причину решения..."></textarea>
+        </label>
+        <button class="btn btn-primary" type="submit">Сохранить изменения</button>
+        <div id="case-msg" class="form-msg"></div>
+      </form>
+      <div class="mt-16">
+        <h3>История изменений задачи</h3>
+        <div id="case-history-list" class="history-list"></div>
+      </div>
+    </div>
+  </div>
+
   <footer class="footer">
-    Infrastructure Security Platform MVP · Поверх <code>linux-audit</code> · Данные рассчитываются из БД в реальном времени
+    Infrastructure Security Platform v1.1 · Поверх <code>linux-audit</code> · Данные рассчитываются из БД в реальном времени
   </footer>
 
   <script src="/static/app.js"></script>

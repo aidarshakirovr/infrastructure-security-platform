@@ -26,6 +26,7 @@ from isp_platform.schemas import (
     ServerMetadata,
 )
 from isp_platform.services.exception_service import ensure_utc, find_waiver, get_active_exception_lookup
+from isp_platform.services.sla_service import sync_cases_from_scan
 
 _VALID_STATUSES = {s.value for s in Status}
 _VALID_SEVERITIES = {s.value for s in Severity}
@@ -215,6 +216,7 @@ def ingest_report(
     server_meta: ServerMetadata | None = None,
     scanned_at: datetime | None = None,
     is_demo: bool = False,
+    actor_id: str = "system:scan",
 ) -> ScanSummaryOut:
     """Сохраняет отчёт linux-audit в БД и вычисляет дрейф относительно предыдущего скана."""
     if isinstance(report_data, Report):
@@ -337,10 +339,24 @@ def ingest_report(
         if drift_rows:
             db.add_all(drift_rows)
 
+    waiver_lookup = get_active_exception_lookup(db)
+    waived_ids = {
+        f.check_id.upper()
+        for f in findings
+        if f.status in (Status.FAIL.value, Status.WARN.value)
+        and find_waiver(waiver_lookup, srv.id, f.check_id) is not None
+    }
+    sync_cases_from_scan(
+        db,
+        server_id=srv.id,
+        scan_id=scan.id,
+        scan_ts=scan_ts,
+        findings=findings,
+        waived_check_ids=waived_ids,
+        actor_id=actor_id,
+    )
     db.commit()
     db.refresh(scan)
-
-    waiver_lookup = get_active_exception_lookup(db)
     eff_score, waived_count = compute_effective_score_for_findings(findings, waiver_lookup)
     return ScanSummaryOut(
         id=scan.id,
@@ -365,7 +381,7 @@ def ingest_report(
     )
 
 
-def run_local_audit_and_ingest(db: Session, req: LocalScanRunRequest) -> ScanSummaryOut:
+def run_local_audit_and_ingest(db: Session, req: LocalScanRunRequest, actor_id: str = "system:local_scan") -> ScanSummaryOut:
     """Запускает существующий linux_audit.engine.run_scan и сохраняет результат в платформе."""
     host = Host(root=req.root)
     report = run_scan(host, only=req.only, skip=req.skip, min_severity=req.min_severity)
@@ -376,7 +392,7 @@ def run_local_audit_and_ingest(db: Session, req: LocalScanRunRequest) -> ScanSum
         os_name=req.os_name,
         ip_address=req.ip_address,
     )
-    return ingest_report(db, report, server_meta=meta, is_demo=False)
+    return ingest_report(db, report, server_meta=meta, is_demo=False, actor_id=actor_id)
 
 
 def get_scan_detail(db: Session, scan_id: int) -> ScanDetailOut | None:
