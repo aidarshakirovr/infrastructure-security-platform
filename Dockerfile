@@ -8,8 +8,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY linux-audit ./linux-audit
-COPY linux_audit ./linux_audit
 COPY isp_platform ./isp_platform
 COPY scripts ./scripts
 COPY demo ./demo

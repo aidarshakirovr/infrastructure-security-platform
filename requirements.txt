@@ -8,3 +8,6 @@ python-multipart==0.0.20
 httpx==0.28.1
 pytest==8.3.4
 pyyaml==6.0.2
+# Движок linux-audit как версионированная зависимость (релизный тег v1.0.0).
+# Архив тега с GitHub: git в окружении не нужен (в том числе в образе python:3.12-slim).
+linux-audit @ https://github.com/aidarshakirovr/linux-audit/archive/refs/tags/v1.0.0.tar.gz

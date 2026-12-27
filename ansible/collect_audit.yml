@@ -22,10 +22,27 @@
         state: directory
         mode: "0700"
 
-    - name: Copy read-only linux-audit package to target host
+    # Движок linux-audit больше не хранится в этом репозитории: он ставится как пакет
+    # (pip install -r requirements.txt). На управляющем узле находим каталог установленного
+    # пакета и копируем его на целевой сервер, поэтому серверу не нужны pip и доступ в интернет.
+    # Путь можно задать явно переменной linux_audit_package_path.
+    - name: Locate installed linux-audit package on the control node
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "-c"
+          - "import pathlib, linux_audit; print(pathlib.Path(linux_audit.__file__).resolve().parent)"
+      delegate_to: localhost
+      become: false
+      run_once: true
+      changed_when: false
+      register: linux_audit_pkg
+      when: linux_audit_package_path | default('') | length == 0
+
+    - name: Copy installed linux-audit package to target host
       ansible.builtin.copy:
-        src: "../linux_audit"
-        dest: "{{ remote_work_dir }}/"
+        src: "{{ (linux_audit_package_path | default('')) or (linux_audit_pkg.stdout | trim) }}/"
+        dest: "{{ remote_work_dir }}/linux_audit/"
         mode: "0700"
 
     - name: Run linux-audit in read-only mode (JSON report)

@@ -9,5 +9,4 @@ __pycache__/
 *.db-*
 *.sqlite
 *.sqlite3
-docs/proof/local.*
 demo/fixtures/
