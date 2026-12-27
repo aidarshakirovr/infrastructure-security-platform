@@ -144,7 +144,12 @@ def get_dashboard_stats(db: Session) -> DashboardStatsOut:
     compliance_pct = int(round(sum(scores) / len(scores))) if scores else 0
 
     remediated_findings = (
-        db.scalar(select(func.count(DriftEvent.id)).where(DriftEvent.change_type == "improved")) or 0
+        db.scalar(
+            select(func.count(DriftEvent.id)).where(
+                DriftEvent.change_type == "improved",
+                DriftEvent.new_status == Status.PASS.value,
+            )
+        ) or 0
     )
 
     all_exceptions = db.scalars(select(PolicyException)).all()

@@ -55,7 +55,10 @@ def api_run_local_scan(payload: LocalScanRunRequest, db: Session = Depends(get_d
     root_path = Path(payload.root)
     if not root_path.exists() or not root_path.is_dir():
         raise HTTPException(status_code=400, detail=f"Указанный корень не существует: {payload.root}")
-    return run_local_audit_and_ingest(db, payload)
+    try:
+        return run_local_audit_and_ingest(db, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("", response_model=list[ScanSummaryOut])

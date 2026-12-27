@@ -147,7 +147,7 @@
       : '<tr><td colspan="4" class="muted">Открытых нарушений нет.</td></tr>';
 
     // Recent drift
-    const driftLabels = { improved: "Устранено", regressed: "Ухудшение", config_changed: "Конфиг изменён", added: "Добавлено", removed: "Удалено" };
+    const driftLabels = { improved: "Улучшение", regressed: "Ухудшение", config_changed: "Конфиг изменён", added: "Добавлено", removed: "Удалено" };
     $("recent-drift-body").innerHTML = (stats.recent_drift || []).slice(0, 6).length
       ? stats.recent_drift
           .slice(0, 6)
@@ -244,7 +244,7 @@
         .map((sc) => {
           const dr = sc.drift_summary || {};
           const drText =
-            (dr.improved ? `<span class="delta-pos">+${dr.improved} испр.</span> ` : "") +
+            (dr.improved ? `<span class="delta-pos">+${dr.improved} улучш.</span> ` : "") +
             (dr.regressed ? `<span class="delta-neg">-${dr.regressed} ухудш.</span> ` : "") +
             (dr.config_changed ? `<span class="muted">${dr.config_changed} конф.</span>` : "");
           return `<tr>
@@ -315,7 +315,7 @@
     const ct = $("drift-filter-type").value;
     if (ct) params.set("change_type", ct);
     const rows = await api("/api/v1/drift?" + params.toString());
-    const labels = { improved: "Устранено", regressed: "Ухудшение", config_changed: "Конфиг изменён", added: "Добавлено", removed: "Удалено" };
+    const labels = { improved: "Улучшение", regressed: "Ухудшение", config_changed: "Конфиг изменён", added: "Добавлено", removed: "Удалено" };
     $("drift-body").innerHTML = rows.length
       ? rows
           .map(

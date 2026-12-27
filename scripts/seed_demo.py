@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import sys
 import tempfile
@@ -82,7 +83,7 @@ def _make_variant(
     )
 
 
-def seed(reset: bool = False) -> None:
+def seed() -> None:
     init_db()
     with tempfile.TemporaryDirectory() as tmp:
         hard_root = Path(tmp) / "hardened"
@@ -102,18 +103,10 @@ def seed(reset: bool = False) -> None:
     now = datetime.now(timezone.utc)
     db = SessionLocal()
     try:
-        if reset and db.query(Scan).filter(Scan.is_demo.is_(False)).count() > 0:
-            print("В БД есть реальные проверки. --reset отменён, данные не изменены.")
-            return
-        if reset:
-            db.query(DriftEvent).delete()
-            db.query(Finding).delete()
-            db.query(PolicyException).delete()
-            db.query(Scan).delete()
-            db.query(Server).delete()
-            db.commit()
-        elif db.query(Server).count() > 0:
-            print("БД уже содержит данные. Используйте --reset для пересоздания demo-набора.")
+        # В таблице исключений нет признака is_demo. Удалять её содержимое нельзя.
+        if any(db.query(model.id).first() is not None
+               for model in (Server, Scan, Finding, DriftEvent, PolicyException)):
+            print("БД уже содержит данные. Для повторной демонстрации укажите новую пустую БД.")
             return
 
         for idx, (hostname, env, role, os_name, ip, target_fails, remediated_n) in enumerate(DEMO_FLEET):
@@ -234,4 +227,5 @@ def seed(reset: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    seed(reset="--reset" in sys.argv)
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    seed()

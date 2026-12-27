@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import os
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -151,7 +153,9 @@ def test_ingest_drift_remediation_and_history(client: TestClient, fixture_root: 
     # Проверяем статистику дашборда
     stats = client.get("/api/v1/dashboard/stats").json()
     assert stats["servers_count"] == 1
-    assert stats["remediated_findings"] == scan2["drift_summary"]["improved"]
+    assert stats["remediated_findings"] == sum(
+        d["new_status"] == "PASS" for d in diff_rows if d["change_type"] == "improved"
+    )
     assert stats["compliance_pct"] >= 95
 
 
@@ -269,3 +273,108 @@ def test_run_local_scan_via_api(client: TestClient, fixture_root: Path):
     assert data["hostname"] == "fixture-hardened-api.local"
     assert data["total_checks"] == 138
     assert data["raw_score"] >= 95
+
+
+def test_older_report_does_not_reverse_drift(client, hardened_report):
+    payload = {"report": hardened_report.to_dict(), "scanned_at": "2026-01-02T00:00:00Z"}
+    assert client.post("/api/v1/scans/ingest", json=payload).status_code == 201
+    payload["scanned_at"] = "2026-01-01T00:00:00Z"
+    payload["report"]["results"][0]["status"] = "FAIL"
+    assert client.post("/api/v1/scans/ingest", json=payload).status_code == 422
+    assert client.get("/api/v1/dashboard/stats").json()["total_scans"] == 1
+    assert client.get("/api/v1/drift").json() == []
+
+
+def test_partial_improvement_is_not_a_fix(client, vulnerable_report):
+    report = vulnerable_report.to_dict()
+    report["results"] = [next(r for r in report["results"] if r["status"] == "FAIL")]
+    for status, expected in (("FAIL", 0), ("WARN", 0), ("PASS", 1)):
+        report["results"][0]["status"] = status
+        response = client.post("/api/v1/scans/ingest", json={"report": report})
+        assert response.status_code == 201
+        assert client.get("/api/v1/dashboard/stats").json()["remediated_findings"] == expected
+
+
+def test_demo_seed_keeps_manual_exception(tmp_path):
+    # Одноразовая БД без сканов, но с созданным вручную глобальным исключением.
+    url = f"sqlite:///{tmp_path / 'demo.db'}"
+    engine = create_engine(url)
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    with sessions.begin() as db:
+        db.add(models.PolicyException(
+            check_id="SSH-01", reason="Manual exception", approved_by="test",
+            expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+        ))
+    cmd = [sys.executable, str(Path(__file__).resolve().parents[1] / "scripts" / "seed_demo.py")]
+    env = dict(os.environ, DATABASE_URL=url)
+    subprocess.run(cmd, env=env, check=True)
+    assert subprocess.run(cmd + ["--reset"], env=env).returncode == 2
+    with sessions() as db:
+        assert db.query(models.PolicyException).one().reason == "Manual exception"
+        assert db.query(models.Scan).count() == 0
+    engine.dispose()
+
+def test_future_scanned_at_is_rejected(client, hardened_report):
+    report = hardened_report.to_dict()
+    future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    response = client.post("/api/v1/scans/ingest", json={"report": report, "scanned_at": future})
+    assert response.status_code == 422
+    assert client.get("/api/v1/dashboard/stats").json()["total_scans"] == 0
+
+
+def test_rejected_older_report_does_not_change_server(client, hardened_report):
+    report = hardened_report.to_dict()
+    report["hostname"] = "meta-host"
+    created = client.post(
+        "/api/v1/scans/ingest",
+        json={
+            "report": report,
+            "server": {"hostname": "meta-host", "environment": "production", "role": "app"},
+            "scanned_at": "2026-01-02T00:00:00Z",
+        },
+    )
+    assert created.status_code == 201
+    rejected = client.post(
+        "/api/v1/scans/ingest",
+        json={
+            "report": report,
+            "server": {"hostname": "meta-host", "environment": "staging", "role": "changed-role"},
+            "scanned_at": "2026-01-01T00:00:00Z",
+        },
+    )
+    assert rejected.status_code == 422
+    servers = client.get("/api/v1/servers").json()
+    row = next(item for item in servers if item["hostname"] == "meta-host")
+    assert row["environment"] == "production"
+    assert row["role"] == "app"
+
+
+def test_local_scan_older_than_stored_scan_returns_422(client, fixture_root: Path):
+    hostname = "fixture-hardened-api.local"
+    created = client.post(
+        "/api/v1/scans/run",
+        json={"root": str(fixture_root / "hardened"), "hostname_override": hostname, "role": "keep-role"},
+    )
+    assert created.status_code == 201, created.text
+    db = next(client.app.dependency_overrides[get_db]())
+    try:
+        scan = db.query(models.Scan).one()
+        scan.scanned_at = datetime.now(timezone.utc) + timedelta(days=1)
+        db.commit()
+    finally:
+        db.close()
+    response = client.post(
+        "/api/v1/scans/run",
+        json={
+            "root": str(fixture_root / "hardened"),
+            "hostname_override": hostname,
+            "environment": "staging",
+            "role": "mutated-by-local",
+        },
+    )
+    assert response.status_code == 422, response.text
+    assert client.get("/api/v1/dashboard/stats").json()["total_scans"] == 1
+    servers = client.get("/api/v1/servers").json()
+    row = next(item for item in servers if item["hostname"] == hostname)
+    assert row["role"] == "keep-role"

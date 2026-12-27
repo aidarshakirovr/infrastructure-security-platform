@@ -1,4 +1,5 @@
 PYTHON ?= python3
+APP_PYTHON = $(if $(wildcard .venv/bin/python),.venv/bin/python,$(PYTHON))
 
 .PHONY: help venv fixtures test isp-test list scan isp-run isp-seed clean
 
@@ -19,23 +20,23 @@ venv:
 	.venv/bin/pip install -q -r requirements.txt
 
 fixtures:
-	$(PYTHON) demo/build_fixtures.py
+	$(APP_PYTHON) demo/build_fixtures.py
 
 test isp-test:
 	@if [ ! -x .venv/bin/pytest ]; then $(MAKE) venv; fi
 	.venv/bin/pytest -q
 
 list:
-	$(PYTHON) -m linux_audit list
+	$(APP_PYTHON) -m linux_audit list
 
 scan:
-	$(PYTHON) -m linux_audit scan --fail-on never
+	$(APP_PYTHON) -m linux_audit scan --fail-on never
 
 isp-seed:
-	$(PYTHON) scripts/seed_demo.py
+	$(APP_PYTHON) scripts/seed_demo.py
 
 isp-run:
-	uvicorn isp_platform.main:app --host 127.0.0.1 --port 8000 --reload
+	$(APP_PYTHON) -m uvicorn isp_platform.main:app --host 127.0.0.1 --port 8000 --reload
 
 clean:
 	rm -rf .pytest_cache __pycache__ isp_platform/__pycache__

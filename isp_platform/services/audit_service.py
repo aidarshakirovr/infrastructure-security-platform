@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import select
@@ -184,18 +184,30 @@ def ingest_report(
         raise ValueError("Отчёт linux-audit не содержит результатов проверок (results пуст)")
 
     hostname = (server_meta.hostname if server_meta and server_meta.hostname else report.hostname) or "unknown-host"
-    srv = _get_or_create_server(db, hostname, server_meta)
+    scan_ts = ensure_utc(scanned_at) if scanned_at else datetime.now(timezone.utc)
+    # Небольшой допуск на расхождение часов. Более далёкое будущее блокировало бы следующие сканы.
+    if scanned_at is not None and scan_ts > datetime.now(timezone.utc) + timedelta(minutes=5):
+        raise ValueError("scanned_at не может быть в будущем.")
 
-    prev_scan = db.scalar(
-        select(Scan)
-        .where(Scan.server_id == srv.id)
-        .order_by(Scan.scanned_at.desc(), Scan.id.desc())
-        .limit(1)
-    )
+    # Проверяем хронологию до создания или обновления сервера.
+    existing = db.scalar(select(Server).where(Server.hostname == hostname))
+    prev_scan = None
+    if existing is not None:
+        prev_scan = db.scalar(
+            select(Scan)
+            .where(Scan.server_id == existing.id)
+            .order_by(Scan.scanned_at.desc(), Scan.id.desc())
+            .limit(1)
+        )
+        if prev_scan is not None and scan_ts < ensure_utc(prev_scan.scanned_at):
+            raise ValueError(
+                "Отчёт старше последнего скана этого сервера. Загружайте отчёты по возрастанию scanned_at."
+            )
+
+    srv = _get_or_create_server(db, hostname, server_meta)
 
     score, _weights = compute_score(report.results)
     counts = count_statuses(report.results)
-    scan_ts = ensure_utc(scanned_at) if scanned_at else datetime.now(timezone.utc)
 
     scan = Scan(
         server_id=srv.id,
