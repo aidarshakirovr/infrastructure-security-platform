@@ -644,6 +644,36 @@ def _try_service_account_auth(raw_token: str, db: Session) -> Principal | None:
     )
 
 
+def _configured_metrics_token() -> str:
+    configured = (settings.isp_metrics_token or "").strip()
+    if configured.startswith("CHANGE_ME"):
+        return ""
+    return configured
+
+
+def _try_metrics_token_auth(raw_token: str) -> Principal | None:
+    """Выделенный токен Prometheus: только право metrics:read, без остальных прав."""
+    configured = _configured_metrics_token()
+    if not configured or not hmac.compare_digest(raw_token.encode("utf-8"), configured.encode("utf-8")):
+        return None
+    bootstrap = _configured_bootstrap_token()
+    if bootstrap and hmac.compare_digest(configured.encode("utf-8"), bootstrap.encode("utf-8")):
+        # Совпадение с bootstrap-токеном сделало бы токен мониторинга полноправным: такой токен не принимается.
+        return None
+    return Principal(
+        actor_id="metrics-token",
+        username="metrics-token",
+        display_name="Metrics Scrape Token",
+        role=ROLE_SERVICE_ACCOUNT,
+        auth_method="metrics_token",
+        user_id=None,
+        session_id=None,
+        service_account_id=None,
+        permissions=frozenset({"metrics:read"}),
+        scoped_server_ids=None,
+    )
+
+
 def _try_bootstrap_token_auth(raw_token: str) -> Principal | None:
     configured = _configured_bootstrap_token()
     if configured and hmac.compare_digest(raw_token.encode("utf-8"), configured.encode("utf-8")):
@@ -686,6 +716,11 @@ def resolve_principal(request: Request, db: Session) -> Principal | None:
 
     raw_token, _src = _extract_token(request)
     if raw_token:
+        metrics_principal = _try_metrics_token_auth(raw_token)
+        if metrics_principal is not None:
+            request.state.principal = metrics_principal
+            return metrics_principal
+
         sa_principal = _try_service_account_auth(raw_token, db)
         if sa_principal is not None:
             request.state.principal = sa_principal

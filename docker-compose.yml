@@ -53,6 +53,7 @@ services:
       AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
       RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}
       ISP_API_TOKEN: ${ISP_API_TOKEN:-}
+      ISP_METRICS_TOKEN: ${ISP_METRICS_TOKEN:-}
       AUTH_REQUIRED: ${AUTH_REQUIRED:-false}
       LOCAL_AUTH_ENABLED: ${LOCAL_AUTH_ENABLED:-true}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
@@ -154,6 +155,17 @@ services:
     image: prom/prometheus:v2.55.1
     profiles: ["monitoring"]
     restart: unless-stopped
+    # Токен мониторинга из окружения записывается во временный файл внутри контейнера
+    # (credentials_file в prometheus.yml) и не попадает в репозиторий и логи.
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        mkdir -p /tmp/isp-prometheus
+        printf '%s' "$$ISP_METRICS_TOKEN" > /tmp/isp-prometheus/metrics_token
+        exec /bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --web.console.libraries=/usr/share/prometheus/console_libraries --web.console.templates=/usr/share/prometheus/consoles
+    environment:
+      ISP_METRICS_TOKEN: ${ISP_METRICS_TOKEN:-}
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:

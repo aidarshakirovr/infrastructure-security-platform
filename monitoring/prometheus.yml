@@ -5,9 +5,11 @@ global:
 scrape_configs:
   - job_name: "isp-platform"
     metrics_path: "/metrics"
-    # В production /metrics требует токен с правом metrics:read:
-    # authorization:
-    #   type: Bearer
-    #   credentials_file: /run/secrets/isp_metrics_token
+    # В production /metrics требует право metrics:read. Prometheus передаёт выделенный
+    # токен ISP_METRICS_TOKEN (только metrics:read) из файла, который контейнер Prometheus
+    # создаёт при старте из переменной окружения. Файл с токеном не хранится в репозитории.
+    authorization:
+      type: Bearer
+      credentials_file: /tmp/isp-prometheus/metrics_token
     static_configs:
       - targets: ["app:8000"]

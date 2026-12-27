@@ -8,7 +8,8 @@ help:
 	@echo "make venv      - создать .venv и установить зависимости, включая linux-audit"
 	@echo "make test      - прогнать тесты платформы (движок linux-audit берётся из установленного пакета)"
 	@echo "make fixtures  - собрать учебные деревья tests/fixtures/{hardened,vulnerable}"
-	@echo "make isp-seed  - заполнить локальную БД демонстрационными данными (DEMO)"
+	@echo "make isp-seed  - заполнить локальную БД демонстрационными данными (DEMO; не в production)"
+	@echo "                 Docker Compose: docker compose -f docker-compose.yml -f docker-compose.demo.yml run --rm --build demo-seed"
 	@echo "make isp-run   - запустить веб-панель и REST API на http://127.0.0.1:8000"
 	@echo ""
 	@echo "=== CLI установленного пакета linux-audit ==="
@@ -32,6 +33,8 @@ list:
 scan:
 	$(APP_PYTHON) -m linux_audit scan --fail-on never
 
+# Локальный запуск. Если рядом лежит .env от Docker Compose с APP_ENV=production, seed откажется работать:
+# тогда выполните APP_ENV=development make isp-seed. Для Docker Compose используйте docker-compose.demo.yml.
 isp-seed:
 	$(APP_PYTHON) scripts/seed_demo.py
 

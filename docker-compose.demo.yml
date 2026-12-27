@@ -1,0 +1,34 @@
+# Демонстрационный стенд: одноразовая загрузка демо-данных в БД Docker Compose.
+#
+# scripts/seed_demo.py намеренно отказывается работать при APP_ENV=production,
+# а сервисы app и worker в docker-compose.yml работают в production.
+# Этот файл добавляет отдельный одноразовый сервис demo-seed (профиль demo),
+# который запускает seed_demo.py с APP_ENV=development только внутри себя.
+# Работающие app и worker остаются в production, защита production не отключается.
+#
+# Запуск (пароль демо-пользователей задаётся в .env через ISP_DEMO_USER_PASS):
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml run --rm --build demo-seed
+
+services:
+  demo-seed:
+    profiles: ["demo"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      app:
+        condition: service_healthy
+    entrypoint: ["python", "scripts/seed_demo.py"]
+    environment:
+      APP_ENV: development
+      AUTO_CREATE_TABLES: "false"
+      RUN_MIGRATIONS: "false"
+      ISP_DEMO_USER_PASS: ${ISP_DEMO_USER_PASS:?Set ISP_DEMO_USER_PASS in .env so demo users get a login password}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-isp_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-isp_db}
+    networks:
+      - isp_internal
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"

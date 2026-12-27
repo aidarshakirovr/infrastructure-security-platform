@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     # Bootstrap / сервисный токен для операций записи (и для администрирования при запуске).
     # Пусто = без токена вне production (если не включены OIDC_ENABLED / AUTH_REQUIRED).
     isp_api_token: str = ""
+    # Отдельный токен только для чтения GET /metrics (Prometheus). Даёт лишь право metrics:read.
+    isp_metrics_token: str = ""
     # Автосоздание таблиц при старте (для SQLite/dev). В Docker/production используются миграции Alembic.
     auto_create_tables: bool = True
 

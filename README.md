@@ -61,7 +61,16 @@ flowchart LR
   # Задайте KEYCLOAK_ADMIN_PASSWORD и POSTGRES_PASSWORD в .env (см. .env.example)
   docker compose --profile keycloak up -d --build
   ```
-  При запуске автоматически импортируется realm `isp` из `keycloak/realm-isp.json` с 5 ролями RBAC и клиентом `isp-platform` (без зашитых секретов). В `redirectUris` клиента `isp-platform` зарегистрированы только callback-адреса для порта 8000 (`http://127.0.0.1:8000/api/v1/auth/oidc/callback` и `http://localhost:8000/api/v1/auth/oidc/callback`). Если платформа доступна на другом порту (например, `API_PORT=18000`), добавьте точный адрес `http://127.0.0.1:18000/api/v1/auth/oidc/callback` в Valid redirect URIs клиента в консоли Keycloak или в `keycloak/realm-isp.json` до импорта: Keycloak не поддерживает шаблоны вида `http://127.0.0.1:*/...` для порта. Поддерживаются срок действия сессии (`SESSION_TTL_MINUTES`), выход из системы (`POST /api/v1/auth/logout`) и немедленный отзыв сессий администратором (`POST /api/v1/admin/users/{id}/revoke-sessions`).
+  При запуске автоматически импортируется realm `isp` из `keycloak/realm-isp.json` с 5 ролями RBAC и клиентом `isp-platform` (без зашитых секретов).
+  Порядок включения входа через Keycloak:
+  1. В `.env` задайте `OIDC_ENABLED=true` (по умолчанию `false`, без этого `/api/v1/auth/oidc/login` отвечает `503`, а кнопка «Войти через Keycloak (OIDC)» в панели скрыта) и `KEYCLOAK_ADMIN_PASSWORD`.
+  2. Если Keycloak опубликован не на порту 8080 (`KEYCLOAK_PORT`), укажите тот же порт в `OIDC_ISSUER_URL`, например `http://127.0.0.1:18080/realms/isp`. `OIDC_INTERNAL_ISSUER_URL=http://keycloak:8080/realms/isp` менять не нужно: внутри сети Compose Keycloak слушает порт 8080.
+  3. Если платформа опубликована не на порту 8000 (`API_PORT`), укажите этот порт в `PUBLIC_BASE_URL` и `OIDC_REDIRECT_URI` и добавьте callback в Keycloak (см. абзац о `redirectUris` ниже).
+  4. Пересоздайте контейнеры: `docker compose --profile keycloak up -d`.
+  5. В импортированном realm `isp` нет пользователей (пароли не хранятся в репозитории). Создайте пользователя в консоли администратора Keycloak `http://127.0.0.1:8080/admin/` (вход под `KEYCLOAK_ADMIN` / `KEYCLOAK_ADMIN_PASSWORD`): realm `isp` → Users → Add user, задайте Username, Email, First name и Last name (без них Keycloak попросит заполнить профиль при первом входе), затем Credentials → Set password (Temporary: Off) и Role mapping → Assign role → одну из ролей realm `isp`: `administrator`, `security_analyst`, `security_auditor`, `read_only`, `infrastructure_owner`. Без роли realm пользователь не получит прав платформы.
+  6. Откройте панель, нажмите «Войти» → «Войти через Keycloak (OIDC)», войдите созданным пользователем. После возврата в панель создаётся HttpOnly-сессия с ролью из Keycloak.
+  7. Выход: кнопка «Выйти» завершает сессию платформы и перенаправляет браузер на endpoint выхода Keycloak (`/protocol/openid-connect/logout`), который завершает SSO-сессию и показывает страницу «You are logged out». Повторный вход через Keycloak снова запрашивает логин и пароль.
+ В `redirectUris` клиента `isp-platform` зарегистрированы только callback-адреса для порта 8000 (`http://127.0.0.1:8000/api/v1/auth/oidc/callback` и `http://localhost:8000/api/v1/auth/oidc/callback`). Если платформа доступна на другом порту (например, `API_PORT=18000`), добавьте точный адрес `http://127.0.0.1:18000/api/v1/auth/oidc/callback` в Valid redirect URIs клиента в консоли Keycloak или в `keycloak/realm-isp.json` до импорта: Keycloak не поддерживает шаблоны вида `http://127.0.0.1:*/...` для порта. Поддерживаются срок действия сессии (`SESSION_TTL_MINUTES`), выход из системы (`POST /api/v1/auth/logout`) и немедленный отзыв сессий администратором (`POST /api/v1/admin/users/{id}/revoke-sessions`).
 - **Сервисные учётные записи (`/api/v1/admin/service-accounts`):** отдельная запись для каждой интеграции с минимальными правами (например, `ansible-collector` только со scope `scans:ingest`). Токены хранятся в БД в виде SHA-256 хеша и показываются один раз при создании.
 
 ### Журнал действий (Audit Log)
@@ -122,6 +131,8 @@ alembic upgrade head
 uvicorn isp_platform.main:app --host 127.0.0.1 --port 8000
 ```
 
+Если в каталоге есть `.env` от Docker Compose, добавьте `APP_ENV=development` перед `alembic` и `uvicorn` (см. раздел «Демонстрационные данные»).
+
 После запуска откройте:
 - Веб-панель: `http://127.0.0.1:8000/`
 - Интерактивный OpenAPI (Swagger UI): `http://127.0.0.1:8000/docs`
@@ -146,14 +157,29 @@ uvicorn isp_platform.main:app --host 127.0.0.1 --port 8000
 
 Чтобы открыть наполненную панель на пустой базе, загрузите демо-набор (15 учебных серверов на реальных результатах `linux-audit`):
 
-```bash
-# Для Docker Compose:
-docker compose exec app python scripts/seed_demo.py
+Для входа под демонстрационными пользователями (`admin`, `analyst`, `auditor`, `viewer`, `owner`) нужен пароль `ISP_DEMO_USER_PASS`: без него пользователи создаются без пароля, и войти через панель в режиме production нельзя. Значение `CHANGE_ME...` считается незаданным.
 
-# Для локального запуска (пустая SQLite-база):
-DATABASE_URL=sqlite:///./isp_demo.db alembic upgrade head
-DATABASE_URL=sqlite:///./isp_demo.db python scripts/seed_demo.py
+**Docker Compose.** Сервисы Compose работают в `APP_ENV=production`, а `scripts/seed_demo.py` в production запускаться отказывается, поэтому команда `docker compose exec app python scripts/seed_demo.py` завершится ошибкой «Загрузка демо-данных запрещена в production». Для демонстрационного стенда используйте отдельный одноразовый сервис `demo-seed` из `docker-compose.demo.yml`: он выполняет seed с `APP_ENV=development` только внутри себя, а работающие `app` и `worker` остаются в production.
+
+```bash
+# 1. В .env задайте пароль демо-пользователей (и снимите комментарий со строки):
+#    ISP_DEMO_USER_PASS=<свой пароль>
+# 2. Стек уже запущен (docker compose up -d --build), миграции применены.
+# 3. Одноразовая загрузка демо-данных:
+docker compose -f docker-compose.yml -f docker-compose.demo.yml run --rm --build demo-seed
 ```
+
+После загрузки войдите в панель под `admin` с паролем из `ISP_DEMO_USER_PASS`. Не используйте демонстрационный стенд с реальными данными.
+
+**Локальный запуск (пустая SQLite-база):**
+
+```bash
+APP_ENV=development DATABASE_URL=sqlite:///./isp_demo.db alembic upgrade head
+APP_ENV=development DATABASE_URL=sqlite:///./isp_demo.db ISP_DEMO_USER_PASS=<свой пароль> python scripts/seed_demo.py
+APP_ENV=development DATABASE_URL=sqlite:///./isp_demo.db uvicorn isp_platform.main:app --host 127.0.0.1 --port 8000
+```
+
+> **Внимание:** настройки читают файл `.env` из текущего каталога. Если в каталоге лежит `.env` от Docker Compose (вариант 1, `APP_ENV=production`), локальный запуск SQLite тоже получит `APP_ENV=production`: seed завершится ошибкой, а чтение API потребует аутентификацию. Явно задайте `APP_ENV=development` в команде (как выше) или запускайте локальный вариант в отдельном клоне без `.env`.
 
 Скрипт идемпотентен: если в базе уже есть серверы или сканы, повторный запуск ничего не перезаписывает и не удаляет существующие данные и исключения ИБ. Чтобы начать с чистого листа, используйте отдельную новую базу данных.
 
@@ -280,6 +306,8 @@ TARGET_DATABASE_URL="postgresql://isp_user:<pass>@127.0.0.1:5432/isp_restore_db"
 - **Каналы (отключены по умолчанию):** Telegram, Email (SMTP), Webhook (HMAC-SHA256 `X-ISP-Signature-256`), Jira (идемпотентная привязка задачи к карточке нарушения без дублей) и SIEM (JSON HTTP / Syslog RFC 5424).
 - **Конфиденциальность и SSRF-защита:** строгий allowlist полей (`GET /api/v1/integrations/siem-schema`, схема `isp.siem.v1`) исключает пароли, токены, cookies и внутренние конфиги; исходящие URL проверяются на SSRF; ошибки доставки сохраняются в журнале `GET /api/v1/integrations/deliveries`.
 - **Prometheus и Grafana:** агрегированные метрики на `GET /metrics` (защищены правом `metrics:read`) и опциональный профиль `docker compose --profile monitoring up -d` (`monitoring/prometheus.yml`, дашборд Grafana).
+
+  В production `/metrics` закрыт, поэтому Prometheus передаёт выделенный токен `ISP_METRICS_TOKEN`, который даёт только право `metrics:read` и не подходит для остальных API. Задайте в `.env` собственное значение (`openssl rand -hex 32`), отличное от `ISP_API_TOKEN`, затем запустите `docker compose --profile monitoring up -d`. При старте контейнер Prometheus записывает токен во временный файл `/tmp/isp-prometheus/metrics_token` и читает его через `credentials_file`; файл не хранится в репозитории, токен не выводится в логи. Если `ISP_METRICS_TOKEN` не задан, оставлен `CHANGE_ME...` или совпадает с `ISP_API_TOKEN`, target `isp-platform` будет DOWN (HTTP 401), а `/metrics` останется защищённым. Grafana: `http://127.0.0.1:3000` (логин `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD`).
 
 ### Отчёты для двух аудиторий (PDF, CSV, JSON)
 - **Управленческий отчёт** (`GET /api/v1/exports/reports/executive?format=pdf|csv|json`): общая оценка, ключевые риски, критические отклонения, выполнение SLA, согласованные исключения, динамика устранения и рекомендации по приоритетам.
