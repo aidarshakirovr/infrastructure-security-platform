@@ -325,6 +325,6 @@ def test_alembic_upgrade_on_fresh_and_legacy_create_all_db(tmp_path: Path, monke
     try:
         with eng_check.connect() as conn:
             assert conn.execute(text("SELECT hostname FROM servers")).scalar() == "legacy-srv"
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0002_v1_1_rbac_audit_sla"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0003_v1_2_scheduler_integrations"
     finally:
         eng_check.dispose()

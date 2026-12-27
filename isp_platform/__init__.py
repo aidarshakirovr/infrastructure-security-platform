@@ -1,3 +1,3 @@
-"""Infrastructure Security Platform — платформа контроля защищённости Linux-инфраструктуры."""
+"""Infrastructure Security Platform — централизованный аудит защищённости Linux-инфраструктуры."""
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"

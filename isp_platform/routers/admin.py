@@ -249,9 +249,17 @@ def create_service_account(
     if db.scalar(select(ServiceAccount).where(ServiceAccount.name == name)):
         raise HTTPException(status_code=409, detail=f"Сервисная учётка '{name}' уже существует")
 
+    if not payload.scopes:
+        raise HTTPException(status_code=422, detail="Для сервисной учётной записи требуется хотя бы одно право (scope)")
     invalid_scopes = [s for s in payload.scopes if s not in ALL_PERMISSIONS]
     if invalid_scopes:
         raise HTTPException(status_code=422, detail=f"Неизвестные права (scopes): {invalid_scopes}")
+    forbidden_sa_scopes = [s for s in payload.scopes if s in {"admin:users", "admin:service_accounts"}]
+    if forbidden_sa_scopes:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Сервисным учётным записям запрещены административные права управления доступом: {forbidden_sa_scopes}",
+        )
 
     raw_token, prefix, tok_hash = generate_service_token()
     sa = ServiceAccount(

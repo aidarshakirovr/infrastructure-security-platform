@@ -27,7 +27,9 @@ from isp_platform.routers import (
     exceptions,
     exports,
     findings,
+    integrations,
     scans,
+    scheduler,
     servers,
 )
 from isp_platform.security import (
@@ -65,7 +67,8 @@ def create_app() -> FastAPI:
         description=(
             "Централизованная платформа контроля защищённости Linux-инфраструктуры: "
             "RBAC, Keycloak OIDC, журнал действий, жизненный цикл нарушений и SLA, "
-            "согласование исключений, дрейф конфигураций и аудит CIS/MITRE ATT&CK."
+            "согласование исключений, планировщик и очередь задач, интеграции/SIEM, "
+            "отчёты PDF/CSV/JSON, дрейф конфигураций и аудит CIS/MITRE ATT&CK."
         ),
         lifespan=_lifespan,
     )
@@ -75,7 +78,7 @@ def create_app() -> FastAPI:
         allow_origins=settings.cors_origins_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-API-Token", "X-Request-ID"],
+        allow_headers=["Authorization", "Content-Type", "X-API-Token", "X-CSRF-Token", "X-Request-ID"],
     )
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(RateLimitMiddleware)
@@ -123,6 +126,8 @@ def create_app() -> FastAPI:
     app.include_router(findings.router)
     app.include_router(drift.router)
     app.include_router(exceptions.router)
+    app.include_router(scheduler.router)
+    app.include_router(integrations.router)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

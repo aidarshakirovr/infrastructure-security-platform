@@ -183,7 +183,9 @@ def test_exception_approval_no_self_approval_expiry_and_audit_trail(client: Test
     monkeypatch.setattr(settings, "auth_required", True)
 
     # 1. analyst_a подаёт заявку на исключение (статус pending, НЕ скрывает FAIL)
-    assert client.post("/api/v1/auth/login", json={"username": "analyst_a", "password": "StrongPassword123!"}).status_code == 200
+    r_la = client.post("/api/v1/auth/login", json={"username": "analyst_a", "password": "StrongPassword123!"})
+    assert r_la.status_code == 200
+    client.headers["X-CSRF-Token"] = r_la.json()["csrf_token"]
     req_exc = client.post(
         "/api/v1/exceptions",
         headers={"X-Request-ID": "req-trace-exc-001"},
@@ -215,7 +217,9 @@ def test_exception_approval_no_self_approval_expiry_and_audit_trail(client: Test
     assert st_pending["pending_exceptions"] == 1
 
     # 2. analyst_b согласовывает заявку -> две оценки расходятся: аудит=0%, политика=100%
-    assert client.post("/api/v1/auth/login", json={"username": "analyst_b", "password": "StrongPassword123!"}).status_code == 200
+    r_lb = client.post("/api/v1/auth/login", json={"username": "analyst_b", "password": "StrongPassword123!"})
+    assert r_lb.status_code == 200
+    client.headers["X-CSRF-Token"] = r_lb.json()["csrf_token"]
     app_r = client.post(f"/api/v1/exceptions/{exc['id']}/approve", json={"reason": "Компенсирующие меры проверены"})
     assert app_r.status_code == 200 and app_r.json()["effective_state"] == "active"
 
@@ -249,7 +253,9 @@ def test_exception_approval_no_self_approval_expiry_and_audit_trail(client: Test
     assert cases[0]["task_status"] == "reopened"
 
     # 4. Аудитор проверяет журнал действий: корреляция по request_id, нет секретов, append-only
-    assert client.post("/api/v1/auth/login", json={"username": "auditor_1", "password": "StrongPassword123!"}).status_code == 200
+    r_au = client.post("/api/v1/auth/login", json={"username": "auditor_1", "password": "StrongPassword123!"})
+    assert r_au.status_code == 200
+    client.headers["X-CSRF-Token"] = r_au.json()["csrf_token"]
     # Попытка неудачного входа тоже попадает в журнал без пароля
     bad_login = client.post("/api/v1/auth/login", json={"username": "auditor_1", "password": "WrongSecretPassword999!"})
     assert bad_login.status_code == 401

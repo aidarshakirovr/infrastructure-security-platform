@@ -1,7 +1,7 @@
 # Infrastructure Security Platform
 
 [![CI](https://github.com/aidarshakirovr/infrastructure-security-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/aidarshakirovr/infrastructure-security-platform/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-1.1.0-blue)
+![Version](https://img.shields.io/badge/version-1.2.0-blue)
 ![Python](https://img.shields.io/badge/python-3.12+-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -22,7 +22,7 @@
 flowchart LR
     H["Linux-хосты / фикстуры<br/>linux-audit v1.0.0 (read-only)"] -->|Ansible / HTTP POST JSON| API
     subgraph API["FastAPI REST API (порт 8000)"]
-        M["Middleware:<br/>лимит размера (413) · rate limit (429)<br/>CORS allowlist · security headers"] --> AUTH["Проверка прав:<br/>ISP_API_TOKEN на запись<br/>(v1.1: OIDC / RBAC)"]
+        M["Middleware:<br/>лимит размера (413) · rate limit (429)<br/>CORS allowlist · security headers"] --> AUTH["Проверка прав:<br/>RBAC / OIDC Keycloak /<br/>Service Tokens / API Token"]
         AUTH --> VAL["Валидация схемы,<br/>хронологии scanned_at,<br/>расчёт дрейфа и оценки"]
     end
     VAL -->|SQLAlchemy 2 + Alembic| DB[("PostgreSQL 16<br/>(или SQLite локально)")]
@@ -31,7 +31,7 @@ flowchart LR
 
 **Где проверяются права:**
 - Все изменяющие эндпоинты (`POST /api/v1/scans/ingest`, `POST /api/v1/scans/run`, `POST/PATCH/DELETE /api/v1/exceptions`) защищены зависимостью `require_api_token` (`X-API-Token` или `Authorization: Bearer`). В `APP_ENV=production` без заданного `ISP_API_TOKEN` запись заблокирована (`503`).
-- В v1.0 чтение (`GET`) открыто для локального стенда или работы за корпоративным reverse proxy; ролевой доступ (RBAC / Keycloak) и проверка прав на каждый сервер запланированы на этап v1.1.
+- В `APP_ENV=production` все запросы (включая `GET`) требуют аутентификацию и проверку ролевых прав (RBAC / Keycloak OIDC / сервисный токен), кроме `/health`; в `development` локальный просмотр доступен для стенда.
 
 ---
 
@@ -61,7 +61,7 @@ flowchart LR
   # Задайте KEYCLOAK_ADMIN_PASSWORD и POSTGRES_PASSWORD в .env (см. .env.example)
   docker compose --profile keycloak up -d --build
   ```
-  При запуске автоматически импортируется realm `isp` из `keycloak/realm-isp.json` с 5 ролями RBAC и клиентом `isp-platform` (без зашитых секретов). Поддерживаются срок действия сессии (`SESSION_TTL_MINUTES`), выход из системы (`POST /api/v1/auth/logout`) и немедленный отзыв сессий администратором (`POST /api/v1/admin/users/{id}/revoke-sessions`).
+  При запуске автоматически импортируется realm `isp` из `keycloak/realm-isp.json` с 5 ролями RBAC и клиентом `isp-platform` (без зашитых секретов). В `redirectUris` клиента `isp-platform` зарегистрированы только callback-адреса для порта 8000 (`http://127.0.0.1:8000/api/v1/auth/oidc/callback` и `http://localhost:8000/api/v1/auth/oidc/callback`). Если платформа доступна на другом порту (например, `API_PORT=18000`), добавьте точный адрес `http://127.0.0.1:18000/api/v1/auth/oidc/callback` в Valid redirect URIs клиента в консоли Keycloak или в `keycloak/realm-isp.json` до импорта: Keycloak не поддерживает шаблоны вида `http://127.0.0.1:*/...` для порта. Поддерживаются срок действия сессии (`SESSION_TTL_MINUTES`), выход из системы (`POST /api/v1/auth/logout`) и немедленный отзыв сессий администратором (`POST /api/v1/admin/users/{id}/revoke-sessions`).
 - **Сервисные учётные записи (`/api/v1/admin/service-accounts`):** отдельная запись для каждой интеграции с минимальными правами (например, `ansible-collector` только со scope `scans:ingest`). Токены хранятся в БД в виде SHA-256 хеша и показываются один раз при создании.
 
 ### Журнал действий (Audit Log)
@@ -74,7 +74,7 @@ flowchart LR
 
 - Статус задачи (`FindingCase`) хранится отдельно от результата проверки (`Finding`): `Open` → `In Progress` (при назначении исполнителя с комментарием) → `Pending Verification` → `Resolved` (только после подтверждения `PASS`), а также `Accepted Risk`, `False Positive` (обязательна причина и автор) и `Reopened` (при повторном `FAIL` с сохранением всей истории).
 - Настраиваемая политика SLA (`GET/PUT /api/v1/policies/sla`): по умолчанию `Critical` — 24 часа, `High` — 7 дней, `Medium` — 30 дней, `Low` — 90 дней.
-- Просроченные задачи (`GET /api/v1/findings/overdue`) и проверка эскалаций (`POST /api/v1/findings/sla/check`) фиксируют уведомления владельцу и эскалацию ответственному руководителю в `notification_events` (внешние каналы доставки планируются в v1.2).
+- Просроченные задачи (`GET /api/v1/findings/overdue`) и проверка эскалаций (`POST /api/v1/findings/sla/check`) фиксируют уведомления владельцу и эскалацию ответственному руководителю в `notification_events` и доставляются во внешние каналы (Telegram, Email, Webhook, Jira, SIEM Syslog/JSON).
 
 ### Согласование исключений из политик
 
@@ -106,7 +106,7 @@ docker compose up -d --build
 Проверка готовности:
 ```bash
 curl -fsS http://127.0.0.1:8000/health
-# {"status":"ok","version":"1.0.0"}
+# {"status":"ok","version":"1.2.0"}
 ```
 
 ### Вариант 2: локальный запуск (SQLite)
@@ -255,10 +255,33 @@ TARGET_DATABASE_URL="postgresql://isp_user:<pass>@127.0.0.1:5432/isp_restore_db"
 - **Безопасность:** подробное описание активов, границ доверия и мер защиты приведено в [THREAT_MODEL.md](THREAT_MODEL.md) и [SECURITY.md](SECURITY.md).
 - **История изменений:** [CHANGELOG.md](CHANGELOG.md).
 - **Планы развития:**
-  - **v1.1:** ролевой доступ (RBAC / OIDC / Keycloak), журнал действий (Audit Log), SLA по срокам устранения нарушений, согласование исключений без самосогласования.
-  - **v1.2:** обновлённая веб-панель с графиками динамики, планировщик проверок и очередь задач, уведомления (Telegram, почта, Webhook, Prometheus/SIEM), экспорт отчётов в PDF/CSV/JSON.
+  - **v1.0–v1.2 реализованы:** изоляция тестовой БД, RBAC + Keycloak OIDC, журнал действий, SLA и согласование исключений, обновлённая веб-панель с трендами и MTTR, планировщик и очередь задач, уведомления/интеграции (Telegram, Email, Webhook, Jira, Prometheus/Grafana, SIEM) и экспорт отчётов PDF/CSV/JSON.
 
 ## Связанные проекты и лицензия
 
 - Движок проверок: [linux-audit](https://github.com/aidarshakirovr/linux-audit)
 - Лицензия: [MIT](LICENSE). Автор: Aidar Shakirov.
+
+---
+
+## Возможности v1.2 (Автоматизация, интеграции и отчёты)
+
+### Панель мониторинга
+- **Фильтры и периоды:** переключение периодов **7 / 30 / 90 дней**, разделение сред (**Production / Stage / Development**), отделение **рабочих отчётов от демо-данных** (`all` / `real` / `demo`), поиск по серверу и коду проверки.
+- **Показатели и достоверность:** раздельные счётчики серверов, правил (`138`) и сканов, динамика оценки, **MTTR** с пояснением расчёта и размером выборки, явное различие между «Нет данных» и нулевым значением.
+- **Интерфейс:** светлая и тёмная темы, адаптивная вёрстка для ПК и телефона, текстовое дублирование цветовых бейджей, переходы из проблемных серверов и топа нарушений к истории сервера и карточке нарушения.
+
+### Планировщик, очередь задач и Ansible
+- **Расписания и воркер:** сервис `worker` в `docker-compose.yml` (`python -m isp_platform.worker`, запускается после `app` healthcheck без гонки миграций), поддержка IANA часовых поясов (`Europe/Moscow`), повторные попытки с экспоненциальным backoff и сохранение причины окончательного отказа.
+- **Защита от дублей и давность данных:** уникальный `run_id` для сканов (повторная доставка возвращает существующий скан с заголовком `X-ISP-Deduplicated: true`), контроль свежести серверов (`GET /api/v1/scheduler/freshness`).
+- **Массовый сбор через Ansible:** `ansible/collect_audit.yml` с изоляцией сбоев по каждому узлу (`block/rescue`), чтобы ошибка одного хоста не останавливала обработку остальных.
+
+### Уведомления, SIEM и мониторинг
+- **Каналы (отключены по умолчанию):** Telegram, Email (SMTP), Webhook (HMAC-SHA256 `X-ISP-Signature-256`), Jira (идемпотентная привязка задачи к карточке нарушения без дублей) и SIEM (JSON HTTP / Syslog RFC 5424).
+- **Конфиденциальность и SSRF-защита:** строгий allowlist полей (`GET /api/v1/integrations/siem-schema`, схема `isp.siem.v1`) исключает пароли, токены, cookies и внутренние конфиги; исходящие URL проверяются на SSRF; ошибки доставки сохраняются в журнале `GET /api/v1/integrations/deliveries`.
+- **Prometheus и Grafana:** агрегированные метрики на `GET /metrics` (защищены правом `metrics:read`) и опциональный профиль `docker compose --profile monitoring up -d` (`monitoring/prometheus.yml`, дашборд Grafana).
+
+### Отчёты для двух аудиторий (PDF, CSV, JSON)
+- **Управленческий отчёт** (`GET /api/v1/exports/reports/executive?format=pdf|csv|json`): общая оценка, ключевые риски, критические отклонения, выполнение SLA, согласованные исключения, динамика устранения и рекомендации по приоритетам.
+- **Технический отчёт** (`GET /api/v1/exports/reports/technical?format=pdf|csv|json`): сервер, код проверки, категория, критичность, дата обнаружения, ответственный, фактическое vs ожидаемое состояние, рекомендация, CIS/MITRE и команда повторной проверки.
+- **Защита выгрузки:** применяются права RBAC и фильтры, поддерживается кириллица в PDF (DejaVuSans), защита от CSV formula injection.

@@ -1,81 +1,97 @@
 ---
-# Сбор отчётов linux-audit с парка Linux-серверов и загрузка в Infrastructure Security Platform.
-# Пример запуска:
-#   ansible-playbook -i ansible/inventory.example.ini ansible/collect_audit.yml -e "isp_api_url=http://127.0.0.1:8000"
-# Токен записи берётся из переменной isp_api_token (например, из Ansible Vault или переменной окружения ISP_API_TOKEN).
-
-- name: Collect Linux security audit and upload to ISP
-  hosts: linux_servers
+# Массовый сбор отчётов linux-audit и идемпотентная доставка в Infrastructure Security Platform.
+# Ошибка одного узла не останавливает остальные (any_errors_fatal: false + block/rescue),
+# а уникальный run_id предотвращает дублирование скана при повторной доставке.
+- name: Collect linux-audit reports and deliver to ISP
+  hosts: "{{ isp_target_hosts | default('linux_servers') }}"
   gather_facts: true
-  become: true
+  any_errors_fatal: false
   vars:
-    isp_api_url: "http://127.0.0.1:8000"
-    isp_api_token: "{{ lookup('ansible.builtin.env', 'ISP_API_TOKEN') }}"
-    remote_work_dir: "/tmp/linux-audit-collect"
-    server_environment: "{{ server_env | default('production') }}"
-    server_role: "{{ role_name | default('linux-server') }}"
+    isp_api_url: "{{ lookup('env', 'ISP_API_URL') | default('http://127.0.0.1:8000', true) }}"
+    isp_api_token: "{{ lookup('env', 'ISP_API_TOKEN') | default('', true) }}"
+    isp_run_id: "{{ lookup('env', 'ISP_RUN_ID') | default('ansible-' ~ ansible_facts['date_time']['iso8601_basic_short'], true) }}"
+    isp_audit_root: "{{ audit_root | default('/') }}"
+    isp_linux_audit_bin: "{{ linux_audit_bin | default('linux-audit') }}"
+    isp_status_dir: "{{ lookup('env', 'ISP_ANSIBLE_STATUS_DIR') | default('/tmp/isp-ansible-status', true) }}"
 
   tasks:
-    - name: Create temporary working directory on target host
-      ansible.builtin.file:
-        path: "{{ remote_work_dir }}"
-        state: directory
-        mode: "0700"
+    - name: Run linux-audit and deliver report per node
+      block:
+        - name: Execute linux-audit in JSON mode
+          ansible.builtin.command:
+            argv:
+              - "{{ isp_linux_audit_bin }}"
+              - "scan"
+              - "--root"
+              - "{{ isp_audit_root }}"
+              - "--json"
+              - "/tmp/isp-linux-audit-{{ inventory_hostname }}.json"
+              - "--fail-on"
+              - "never"
+              - "--quiet"
+          register: audit_cmd
+          changed_when: false
+          failed_when: audit_cmd.rc not in [0, 1, 2]
 
-    # Движок linux-audit больше не хранится в этом репозитории: он ставится как пакет
-    # (pip install -r requirements.txt). На управляющем узле находим каталог установленного
-    # пакета и копируем его на целевой сервер, поэтому серверу не нужны pip и доступ в интернет.
-    # Путь можно задать явно переменной linux_audit_package_path.
-    - name: Locate installed linux-audit package on the control node
-      ansible.builtin.command:
-        argv:
-          - "{{ ansible_playbook_python }}"
-          - "-c"
-          - "import pathlib, linux_audit; print(pathlib.Path(linux_audit.__file__).resolve().parent)"
-      delegate_to: localhost
-      become: false
-      run_once: true
-      changed_when: false
-      register: linux_audit_pkg
-      when: linux_audit_package_path | default('') | length == 0
+        - name: Read generated JSON report from node
+          ansible.builtin.slurp:
+            src: "/tmp/isp-linux-audit-{{ inventory_hostname }}.json"
+          register: audit_report_file
 
-    - name: Copy installed linux-audit package to target host
-      ansible.builtin.copy:
-        src: "{{ (linux_audit_package_path | default('')) or (linux_audit_pkg.stdout | trim) }}/"
-        dest: "{{ remote_work_dir }}/linux_audit/"
-        mode: "0700"
+        - name: Remove temporary JSON report on node
+          ansible.builtin.file:
+            path: "/tmp/isp-linux-audit-{{ inventory_hostname }}.json"
+            state: absent
 
-    - name: Run linux-audit in read-only mode (JSON report)
-      ansible.builtin.command:
-        cmd: "python3 -m linux_audit scan --json {{ remote_work_dir }}/report.json --fail-on never"
-        chdir: "{{ remote_work_dir }}"
-      changed_when: false
+        - name: Build ingest payload with unique run_id
+          ansible.builtin.set_fact:
+            isp_node_run_id: "{{ isp_run_id }}:{{ inventory_hostname }}"
+            isp_ingest_payload:
+              run_id: "{{ isp_run_id }}:{{ inventory_hostname }}"
+              server:
+                hostname: "{{ server_hostname | default(inventory_hostname) }}"
+                environment: "{{ server_environment | default('production') }}"
+                role: "{{ server_role | default('linux-server') }}"
+                os_name: "{{ server_os_name | default(ansible_facts['distribution'] ~ ' ' ~ ansible_facts['distribution_version']) }}"
+                ip_address: "{{ ansible_facts['default_ipv4']['address'] | default('127.0.0.1') }}"
+                tags: "{{ server_tags | default('ansible') }}"
+              report: "{{ audit_report_file.content | b64decode | from_json }}"
 
-    - name: Read generated JSON report
-      ansible.builtin.slurp:
-        src: "{{ remote_work_dir }}/report.json"
-      register: audit_report_raw
+        - name: Deliver report to ISP API
+          ansible.builtin.uri:
+            url: "{{ isp_api_url }}/api/v1/scans/ingest"
+            method: POST
+            headers: "{{ {'Content-Type': 'application/json'} | combine({'X-API-Token': isp_api_token} if isp_api_token | length > 0 else {}) }}"
+            body_format: json
+            body: "{{ isp_ingest_payload }}"
+            status_code: [200, 201]
+            timeout: 30
+          register: ingest_resp
+          delegate_to: localhost
 
-    - name: Upload report to Infrastructure Security Platform API
-      delegate_to: localhost
-      become: false
-      ansible.builtin.uri:
-        url: "{{ isp_api_url }}/api/v1/scans/ingest"
-        method: POST
-        body_format: json
-        status_code: 201
-        headers:
-          X-API-Token: "{{ isp_api_token }}"
-        body:
-          report: "{{ audit_report_raw.content | b64decode | from_json }}"
-          server:
-            hostname: "{{ inventory_hostname }}"
-            environment: "{{ server_environment }}"
-            role: "{{ server_role }}"
-            os_name: "{{ ansible_distribution | default('Linux') }} {{ ansible_distribution_version | default('') }}"
-            ip_address: "{{ ansible_default_ipv4.address | default(omit) }}"
+        - name: Record per-node success status
+          ansible.builtin.set_fact:
+            isp_node_status:
+              hostname: "{{ server_hostname | default(inventory_hostname) }}"
+              run_id: "{{ isp_node_run_id }}"
+              status: "ok"
+              scan_id: "{{ ingest_resp.json.id | default(None) }}"
+              raw_score: "{{ ingest_resp.json.raw_score | default(None) }}"
+              deduplicated: "{{ ingest_resp.json.deduplicated | default(false) }}"
+              error: ""
 
-    - name: Clean up temporary files on target host
-      ansible.builtin.file:
-        path: "{{ remote_work_dir }}"
-        state: absent
+      rescue:
+        - name: Record per-node failure status without stopping other hosts
+          ansible.builtin.set_fact:
+            isp_node_status:
+              hostname: "{{ server_hostname | default(inventory_hostname) }}"
+              run_id: "{{ isp_run_id }}:{{ inventory_hostname }}"
+              status: "failed"
+              scan_id: null
+              raw_score: null
+              deduplicated: false
+              error: "{{ ansible_failed_result.msg | default('Audit or delivery failed') }}"
+
+    - name: Print per-node delivery summary
+      ansible.builtin.debug:
+        var: isp_node_status

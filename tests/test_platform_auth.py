@@ -62,20 +62,23 @@ def test_writes_require_token_when_configured(client: TestClient, monkeypatch, f
     )
     assert client.delete(f"/api/v1/exceptions/{eid}", headers={"X-API-Token": TOKEN}).status_code == 200
 
-    # Чтение остаётся доступным без токена
-    assert client.get("/api/v1/dashboard/stats").status_code == 200
-    assert client.get("/api/v1/exceptions").status_code == 200
+    # В production чтение также требует аутентификации
+    assert client.get("/api/v1/dashboard/stats").status_code == 401
+    assert client.get("/api/v1/exceptions").status_code == 401
+    assert client.get("/api/v1/dashboard/stats", headers={"X-API-Token": TOKEN}).status_code == 200
+    assert client.get("/api/v1/exceptions", headers={"X-API-Token": TOKEN}).status_code == 200
 
 
 def test_production_without_token_refuses_writes(client: TestClient, monkeypatch, fixture_root: Path):
     monkeypatch.setattr(settings, "isp_api_token", "")
     monkeypatch.setattr(settings, "app_env", "production")
 
-    assert client.post("/api/v1/scans/ingest", json=_ingest_payload(fixture_root)).status_code == 503
-    assert client.post("/api/v1/scans/run", json={"root": str(fixture_root / "hardened")}).status_code == 503
-    assert client.post("/api/v1/exceptions", json=_exception_payload()).status_code == 503
-    assert client.patch("/api/v1/exceptions/1", json={"reason": "Обновлённая причина"}).status_code == 503
-    assert client.delete("/api/v1/exceptions/1").status_code == 503
+    assert client.post("/api/v1/scans/ingest", json=_ingest_payload(fixture_root)).status_code == 401
+    assert client.post("/api/v1/scans/run", json={"root": str(fixture_root / "hardened")}).status_code == 401
+    assert client.post("/api/v1/exceptions", json=_exception_payload()).status_code == 401
+    assert client.patch("/api/v1/exceptions/1", json={"reason": "Обновлённая причина"}).status_code == 401
+    assert client.delete("/api/v1/exceptions/1").status_code == 401
+    assert client.get("/api/v1/dashboard/stats").status_code == 401
     assert client.get("/health").status_code == 200
 
 

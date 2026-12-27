@@ -1,7 +1,8 @@
-"""Эндпоинты аутентификации: /auth/me, локальный вход, выход, Keycloak OIDC."""
+"""Эндпоинты аутентификации: /auth/me, локальный вход, выход, CSRF и Keycloak OIDC."""
 
 from __future__ import annotations
 
+import secrets
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 from isp_platform.auth import (
     ROLE_LABELS,
     build_oidc_login_url,
+    cookie_is_secure,
     create_user_session,
     exchange_oidc_code,
     get_optional_principal,
@@ -19,6 +21,7 @@ from isp_platform.auth import (
     pop_oidc_state,
     revoke_session,
     upsert_oidc_user,
+    verify_csrf,
     verify_oidc_jwt,
     verify_password,
 )
@@ -31,15 +34,46 @@ from isp_platform.services.audit_log_service import record_audit_event
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 
-def _set_session_cookie(response: Response, raw_token: str) -> None:
+def _set_session_cookies(request: Request, response: Response, raw_token: str) -> str:
+    secure = cookie_is_secure(request)
+    max_age = settings.session_ttl_minutes * 60
+    csrf_token = secrets.token_urlsafe(32)
     response.set_cookie(
         key=settings.session_cookie_name,
         value=raw_token,
         httponly=True,
-        secure=settings.session_cookie_secure,
+        secure=secure,
         samesite="lax",
-        max_age=settings.session_ttl_minutes * 60,
+        max_age=max_age,
         path="/",
+    )
+    response.set_cookie(
+        key=settings.csrf_cookie_name,
+        value=csrf_token,
+        httponly=False,
+        secure=secure,
+        samesite="lax",
+        max_age=max_age,
+        path="/",
+    )
+    return csrf_token
+
+
+def _clear_session_cookies(request: Request, response: Response) -> None:
+    secure = cookie_is_secure(request)
+    response.delete_cookie(
+        key=settings.session_cookie_name,
+        path="/",
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+    )
+    response.delete_cookie(
+        key=settings.csrf_cookie_name,
+        path="/",
+        httponly=False,
+        secure=secure,
+        samesite="lax",
     )
 
 
@@ -61,7 +95,9 @@ def auth_me(request: Request, db: Session = Depends(get_db)) -> AuthMeOut:
             oidc_enabled=settings.oidc_enabled,
             local_auth_enabled=settings.local_auth_enabled,
             auth_required=is_auth_enforced_for_reads(),
+            csrf_token=None,
         )
+    csrf_val = request.cookies.get(settings.csrf_cookie_name) if principal.auth_method == "session" else None
     return AuthMeOut(
         authenticated=principal.authenticated,
         auth_method=principal.auth_method,
@@ -76,6 +112,7 @@ def auth_me(request: Request, db: Session = Depends(get_db)) -> AuthMeOut:
         oidc_enabled=settings.oidc_enabled,
         local_auth_enabled=settings.local_auth_enabled,
         auth_required=is_auth_enforced_for_reads(),
+        csrf_token=csrf_val,
     )
 
 
@@ -87,30 +124,27 @@ def local_login(
     db: Session = Depends(get_db),
 ) -> AuthMeOut:
     if not settings.local_auth_enabled:
-        raise HTTPException(status_code=403, detail="Локальный вход по паролю отключён; используйте Keycloak OIDC")
-
-    username = payload.username.strip()
-    user = db.scalar(select(User).where(User.username == username))
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Локальный вход отключён; используйте вход через Keycloak OIDC",
+        )
+    user = db.scalar(select(User).where(User.username == payload.username.strip()))
     if not user or not user.is_active or not verify_password(payload.password, user.password_hash):
         record_audit_event(
             db,
-            actor_id=f"username:{username}",
+            actor_id=f"user:unknown:{payload.username.strip()}",
             actor_role="anonymous",
             action="auth.login",
             object_type="auth",
-            object_id=username,
+            object_id=payload.username.strip(),
             result="failure",
             request=request,
-            details={"method": "local", "reason": "invalid_credentials_or_inactive"},
+            details={"method": "local", "reason": "invalid_credentials"},
         )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Неверное имя пользователя или пароль",
-        )
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверное имя пользователя или пароль")
 
     sess, raw_token = create_user_session(db, user, auth_method="local")
-    _set_session_cookie(response, raw_token)
-
+    csrf_token = _set_session_cookies(request, response, raw_token)
     record_audit_event(
         db,
         actor_id=f"user:{user.id}:{user.username}",
@@ -140,12 +174,15 @@ def local_login(
         oidc_enabled=settings.oidc_enabled,
         local_auth_enabled=settings.local_auth_enabled,
         auth_required=is_auth_enforced_for_reads(),
+        csrf_token=csrf_token,
     )
 
 
 @router.post("/logout")
 def logout(request: Request, response: Response, db: Session = Depends(get_db)) -> dict[str, str | None]:
     principal = get_optional_principal(request, db)
+    if principal and principal.auth_method == "session":
+        verify_csrf(request, db, principal)
     logout_url: str | None = None
     if principal and principal.session_id:
         sess = db.get(UserSession, principal.session_id)
@@ -160,18 +197,18 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)) 
             actor_id=principal.actor_id,
             actor_role=principal.role,
             action="auth.logout",
-            object_type="auth",
+            object_type="session",
             object_id=principal.session_id,
             result="success",
             request=request,
+            details={"method": principal.auth_method},
         )
-
-    response.delete_cookie(key=settings.session_cookie_name, path="/")
-    return {"status": "ok", "oidc_logout_url": logout_url}
+    _clear_session_cookies(request, response)
+    return {"status": "logged_out", "oidc_logout_url": logout_url}
 
 
 @router.get("/oidc/login")
-def oidc_login() -> RedirectResponse:
+def oidc_login():
     url, _state = build_oidc_login_url()
     return RedirectResponse(url=url, status_code=302)
 
@@ -179,53 +216,23 @@ def oidc_login() -> RedirectResponse:
 @router.get("/oidc/callback")
 def oidc_callback(
     request: Request,
-    code: str | None = Query(default=None),
-    state: str | None = Query(default=None),
-    error: str | None = Query(default=None),
+    code: str = Query(..., min_length=1),
+    state: str = Query(..., min_length=1),
     db: Session = Depends(get_db),
-) -> RedirectResponse:
-    if not settings.oidc_enabled:
-        raise HTTPException(status_code=503, detail="Keycloak OIDC не включён")
-    if error or not code or not state:
-        record_audit_event(
-            db,
-            actor_id="anonymous",
-            actor_role="anonymous",
-            action="auth.login",
-            object_type="auth",
-            object_id="oidc",
-            result="failure",
-            request=request,
-            details={"method": "oidc", "error": error or "missing_code_or_state"},
-        )
-        raise HTTPException(status_code=400, detail=f"Ошибка входа через OIDC: {error or 'отсутствует code/state'}")
-
-    expected_nonce = pop_oidc_state(state)
-    if expected_nonce is None:
-        record_audit_event(
-            db,
-            actor_id="anonymous",
-            actor_role="anonymous",
-            action="auth.login",
-            object_type="auth",
-            object_id="oidc",
-            result="failure",
-            request=request,
-            details={"method": "oidc", "reason": "invalid_or_expired_state"},
-        )
-        raise HTTPException(status_code=400, detail="Недействительный или устаревший параметр state")
-
+):
+    nonce = pop_oidc_state(state)
+    if nonce is None:
+        raise HTTPException(status_code=400, detail="Недействительный или просроченный параметр state OIDC")
     try:
         token_data = exchange_oidc_code(code)
-        id_token = str(token_data.get("id_token") or "")
-        access_token = str(token_data.get("access_token") or "")
+        id_token = token_data.get("id_token")
+        access_token = token_data.get("access_token")
         if not id_token:
             raise ValueError("Ответ Keycloak не содержит id_token")
-        claims = verify_oidc_jwt(id_token, expected_nonce=expected_nonce, verify_aud=True)
-        # Если роли переданы только в access_token, объединяем claims
-        if access_token and "realm_access" not in claims and "resource_access" not in claims:
+        claims = verify_oidc_jwt(id_token, expected_nonce=nonce, verify_aud=True)
+        if access_token:
             try:
-                access_claims = verify_oidc_jwt(access_token, verify_aud=False)
+                access_claims = verify_oidc_jwt(access_token, verify_aud=True)
                 for k in ("realm_access", "resource_access", "roles"):
                     if k in access_claims:
                         claims[k] = access_claims[k]
@@ -274,5 +281,5 @@ def oidc_callback(
     )
 
     redirect = RedirectResponse(url="/", status_code=302)
-    _set_session_cookie(redirect, raw_token)
+    _set_session_cookies(request, redirect, raw_token)
     return redirect

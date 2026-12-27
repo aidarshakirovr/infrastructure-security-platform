@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -16,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from isp_platform.config import settings
-from isp_platform.models import DriftEvent, Finding, Scan, Server
+from isp_platform.models import DriftEvent, Finding, FindingCase, Scan, Server
 from isp_platform.schemas import (
     DriftEventOut,
     FindingOut,
@@ -26,6 +27,7 @@ from isp_platform.schemas import (
     ServerMetadata,
 )
 from isp_platform.services.exception_service import ensure_utc, find_waiver, get_active_exception_lookup
+from isp_platform.services.integration_service import dispatch_security_event
 from isp_platform.services.sla_service import sync_cases_from_scan
 
 _VALID_STATUSES = {s.value for s in Status}
@@ -217,8 +219,47 @@ def ingest_report(
     scanned_at: datetime | None = None,
     is_demo: bool = False,
     actor_id: str = "system:scan",
+    run_id: str | None = None,
+    duration_ms: int | None = None,
 ) -> ScanSummaryOut:
-    """Сохраняет отчёт linux-audit в БД и вычисляет дрейф относительно предыдущего скана."""
+    """Сохраняет отчёт linux-audit в БД, проверяет уникальность run_id и вычисляет дрейф."""
+    clean_run_id = run_id.strip() if isinstance(run_id, str) and run_id.strip() else None
+    if clean_run_id:
+        existing_scan = db.scalar(select(Scan).where(Scan.run_id == clean_run_id))
+        if existing_scan is not None:
+            srv_ex = db.get(Server, existing_scan.server_id)
+            hostname_ex = srv_ex.hostname if srv_ex else f"server-{existing_scan.server_id}"
+            waiver_ex = get_active_exception_lookup(db)
+            eff_ex, waived_ex = compute_effective_score_for_findings(existing_scan.findings, waiver_ex)
+            drifts_ex = db.scalars(select(DriftEvent).where(DriftEvent.curr_scan_id == existing_scan.id)).all()
+            ds_ex: dict[str, int] = {"improved": 0, "regressed": 0, "config_changed": 0, "added": 0, "removed": 0}
+            for d in drifts_ex:
+                if d.change_type in ds_ex:
+                    ds_ex[d.change_type] += 1
+            return ScanSummaryOut(
+                id=existing_scan.id,
+                server_id=existing_scan.server_id,
+                hostname=hostname_ex,
+                tool=existing_scan.tool,
+                version=existing_scan.version,
+                root=existing_scan.root,
+                generated_at=existing_scan.generated_at,
+                scanned_at=ensure_utc(existing_scan.scanned_at),
+                raw_score=existing_scan.raw_score,
+                effective_score=eff_ex,
+                total_checks=existing_scan.total_checks,
+                pass_count=existing_scan.pass_count,
+                fail_count=existing_scan.fail_count,
+                warn_count=existing_scan.warn_count,
+                skip_count=existing_scan.skip_count,
+                waived_count=waived_ex,
+                privileged=existing_scan.privileged,
+                is_demo=existing_scan.is_demo,
+                run_id=existing_scan.run_id,
+                deduplicated=True,
+                duration_ms=existing_scan.duration_ms,
+                drift_summary=ds_ex,
+            )
     if isinstance(report_data, Report):
         report = report_data
         if not report.results:
@@ -272,6 +313,8 @@ def ingest_report(
         privileged=bool(report.privileged),
         notes_json=json.dumps(report.notes or [], ensure_ascii=False),
         is_demo=is_demo,
+        run_id=clean_run_id,
+        duration_ms=duration_ms,
     )
     db.add(scan)
     db.flush()
@@ -358,6 +401,71 @@ def ingest_report(
     db.commit()
     db.refresh(scan)
     eff_score, waived_count = compute_effective_score_for_findings(findings, waiver_lookup)
+
+    # Уведомления во внешние каналы (только для не-демо отчётов и при включённых каналах)
+    if not is_demo:
+        cases_by_check = {
+            c.check_id: c
+            for c in db.scalars(select(FindingCase).where(FindingCase.server_id == srv.id)).all()
+        }
+        for f in findings:
+            if f.status == Status.FAIL.value and f.severity == "critical" and f.check_id.upper() not in waived_ids:
+                fc = cases_by_check.get(f.check_id)
+                dispatch_security_event(
+                    db,
+                    event_key=f"critical:{srv.id}:{f.check_id}:{clean_run_id or scan.id}",
+                    event_type="critical_finding",
+                    severity="critical",
+                    object_type="finding_case",
+                    object_id=str(fc.id if fc else f.id),
+                    case_id=fc.id if fc else None,
+                    raw_payload={
+                        "hostname": srv.hostname,
+                        "server_id": srv.id,
+                        "environment": srv.environment,
+                        "check_id": f.check_id,
+                        "actor_id": actor_id,
+                        "summary": f"Критическое нарушение {f.check_id}: {f.title}",
+                    },
+                )
+        for c in cases_by_check.values():
+            if c.task_status == "reopened" and c.reopened_count > 0 and c.latest_finding_id in {f.id for f in findings}:
+                dispatch_security_event(
+                    db,
+                    event_key=f"reopened:{srv.id}:{c.check_id}:{clean_run_id or scan.id}",
+                    event_type="reopened_finding",
+                    severity=c.severity,
+                    object_type="finding_case",
+                    object_id=str(c.id),
+                    case_id=c.id,
+                    raw_payload={
+                        "hostname": srv.hostname,
+                        "server_id": srv.id,
+                        "environment": srv.environment,
+                        "check_id": c.check_id,
+                        "actor_id": actor_id,
+                        "summary": f"Повторное открытие нарушения {c.check_id} на {srv.hostname}",
+                    },
+                )
+        if prev_scan is not None and (prev_scan.raw_score - scan.raw_score) >= 5:
+            dispatch_security_event(
+                db,
+                event_key=f"score_drop:{srv.id}:{clean_run_id or scan.id}",
+                event_type="score_drop",
+                severity="high" if (prev_scan.raw_score - scan.raw_score) >= 15 else "medium",
+                object_type="scan",
+                object_id=str(scan.id),
+                raw_payload={
+                    "hostname": srv.hostname,
+                    "server_id": srv.id,
+                    "environment": srv.environment,
+                    "actor_id": actor_id,
+                    "score_before": prev_scan.raw_score,
+                    "score_after": scan.raw_score,
+                    "summary": f"Снижение оценки {srv.hostname}: {prev_scan.raw_score}% -> {scan.raw_score}%",
+                },
+            )
+
     return ScanSummaryOut(
         id=scan.id,
         server_id=srv.id,
@@ -377,22 +485,36 @@ def ingest_report(
         waived_count=waived_count,
         privileged=scan.privileged,
         is_demo=scan.is_demo,
+        run_id=scan.run_id,
+        deduplicated=False,
+        duration_ms=scan.duration_ms,
         drift_summary=drift_summary,
     )
 
 
 def run_local_audit_and_ingest(db: Session, req: LocalScanRunRequest, actor_id: str = "system:local_scan") -> ScanSummaryOut:
     """Запускает существующий linux_audit.engine.run_scan и сохраняет результат в платформе."""
+    t0 = time.monotonic()
     host = Host(root=req.root)
     report = run_scan(host, only=req.only, skip=req.skip, min_severity=req.min_severity)
+    duration_ms = max(1, int((time.monotonic() - t0) * 1000))
     meta = ServerMetadata(
         hostname=req.hostname_override or report.hostname,
         environment=req.environment,
         role=req.role,
         os_name=req.os_name,
         ip_address=req.ip_address,
+        tags=req.tags,
     )
-    return ingest_report(db, report, server_meta=meta, is_demo=False, actor_id=actor_id)
+    return ingest_report(
+        db,
+        report,
+        server_meta=meta,
+        is_demo=False,
+        actor_id=actor_id,
+        run_id=req.run_id,
+        duration_ms=duration_ms,
+    )
 
 
 def get_scan_detail(db: Session, scan_id: int) -> ScanDetailOut | None:
@@ -428,6 +550,9 @@ def get_scan_detail(db: Session, scan_id: int) -> ScanDetailOut | None:
         waived_count=waived_count,
         privileged=scan.privileged,
         is_demo=scan.is_demo,
+        run_id=scan.run_id,
+        deduplicated=False,
+        duration_ms=scan.duration_ms,
         drift_summary=drift_summary,
         notes=json.loads(scan.notes_json or "[]"),
         findings=[serialize_finding(f, hostname, waiver_lookup) for f in scan.findings],

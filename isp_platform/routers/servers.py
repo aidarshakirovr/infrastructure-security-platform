@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
@@ -19,10 +21,20 @@ router = APIRouter(prefix="/api/v1/servers", tags=["servers"])
 
 @router.get("", response_model=list[ServerSummaryOut])
 def list_servers(
+    environment: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    data_source: Literal["all", "real", "demo"] = Query(default="all"),
     principal: Principal = Depends(require_permission("servers:read")),
     db: Session = Depends(get_db),
 ) -> list[ServerSummaryOut]:
-    return get_server_summaries(db, scoped_server_ids=principal.scoped_server_ids)
+    return get_server_summaries(
+        db,
+        environment=environment,
+        search=search,
+        scoped_server_ids=principal.scoped_server_ids,
+        data_source=data_source,
+        viewer=principal,
+    )
 
 
 @router.get("/{server_id}/history", response_model=list[ScanSummaryOut])

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import socket
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
@@ -29,16 +30,18 @@ router = APIRouter(prefix="/api/v1/scans", tags=["scans"])
 def ingest_scan_report(
     payload: ScanIngestRequest,
     request: Request,
+    response: Response,
     principal: Principal = Depends(require_permission("scans:ingest", is_write=True)),
     db: Session = Depends(get_db),
 ) -> ScanSummaryOut:
-    # Если у субъекта ограниченный список серверов, проверяем привязку до загрузки
+    # Если у субъекта ограниченный список серверов, проверяем привязку строго (пустой hostname тоже запрещён)
     hostname = (
         payload.server.hostname if payload.server and payload.server.hostname else payload.report.get("hostname")
     )
-    if principal.is_server_scoped and hostname:
-        existing = db.scalar(select(Server).where(Server.hostname == hostname))
-        if existing is None or not principal.can_access_server(existing.id):
+    hostname_str = str(hostname).strip() if hostname else ""
+    if principal.is_server_scoped:
+        existing = db.scalar(select(Server).where(Server.hostname == hostname_str)) if hostname_str else None
+        if not hostname_str or existing is None or not principal.can_access_server(existing.id):
             record_audit_event(
                 db,
                 actor_id=principal.actor_id,
@@ -59,6 +62,7 @@ def ingest_scan_report(
             scanned_at=payload.scanned_at,
             is_demo=payload.is_demo,
             actor_id=principal.actor_id,
+            run_id=payload.run_id,
         )
     except ValueError as exc:
         record_audit_event(
@@ -83,8 +87,10 @@ def ingest_scan_report(
         object_id=str(res.id),
         result="success",
         request=request,
-        details={"server_id": res.server_id, "hostname": res.hostname, "raw_score": res.raw_score},
+        details={"server_id": res.server_id, "hostname": res.hostname, "raw_score": res.raw_score, "deduplicated": res.deduplicated},
     )
+    if res.deduplicated:
+        response.headers["X-ISP-Deduplicated"] = "true"
     return res
 
 
@@ -97,6 +103,21 @@ def run_local_scan(
 ) -> ScanSummaryOut:
     if not settings.allow_local_scan:
         raise HTTPException(status_code=403, detail="Локальный запуск сканирования отключён в настройках сервера")
+    if principal.is_server_scoped:
+        target_host = (payload.hostname_override or socket.gethostname() or "").strip()
+        existing = db.scalar(select(Server).where(Server.hostname == target_host)) if target_host else None
+        if not target_host or existing is None or not principal.can_access_server(existing.id):
+            record_audit_event(
+                db,
+                actor_id=principal.actor_id,
+                actor_role=principal.role,
+                action="scan.run",
+                object_type="server",
+                object_id=target_host or "unknown",
+                result="denied",
+                request=request,
+            )
+            raise HTTPException(status_code=403, detail="Запуск сканирования для этого сервера запрещён")
     try:
         res = run_local_audit_and_ingest(db, payload, actor_id=principal.actor_id)
     except ValueError as exc:

@@ -25,8 +25,71 @@
   let overdueOnlyMode = false;
 
   const TOKEN_KEY = "isp_api_token";
+  const THEME_KEY = "isp_theme";
   const getToken = () => { try { return sessionStorage.getItem(TOKEN_KEY) || ""; } catch { return ""; } };
   const setToken = (t) => { try { if (t) sessionStorage.setItem(TOKEN_KEY, t); else sessionStorage.removeItem(TOKEN_KEY); } catch {} };
+
+  function getCookie(name) {
+    const prefix = name + "=";
+    const parts = (document.cookie || "").split(";");
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (trimmed.startsWith(prefix)) {
+        return decodeURIComponent(trimmed.slice(prefix.length));
+      }
+    }
+    return "";
+  }
+
+  function getCsrfToken() {
+    return getCookie("isp_csrf") || (currentAuth && currentAuth.csrf_token) || "";
+  }
+
+  function applyTheme(theme) {
+    const mode = theme === "light" ? "light" : "dark";
+    if (mode === "light") {
+      document.documentElement.setAttribute("data-theme", "light");
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+    }
+    const btn = $("btn-theme");
+    if (btn) btn.textContent = mode === "light" ? "Тёмная тема" : "Светлая тема";
+    try { localStorage.setItem(THEME_KEY, mode); } catch {}
+  }
+
+  (function initTheme() {
+    let saved = "";
+    try { saved = localStorage.getItem(THEME_KEY) || ""; } catch {}
+    if (!saved && window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+      saved = "light";
+    }
+    applyTheme(saved || "dark");
+    if ($("btn-theme")) {
+      $("btn-theme").addEventListener("click", () => {
+        const isLight = document.documentElement.getAttribute("data-theme") === "light";
+        applyTheme(isLight ? "dark" : "light");
+      });
+    }
+  })();
+
+  let overviewPeriod = 30;
+  const sevLabels = {
+    critical: "Critical · Критич.",
+    high: "High · Высокий",
+    medium: "Medium · Средний",
+    low: "Low · Низкий",
+  };
+  const jobStatusLabels = {
+    pending: ["Ожидает (pending)", "pill-info"],
+    running: ["Выполняется (running)", "pill-warn"],
+    done: ["Завершено (done)", "pill-ok"],
+    failed: ["Ошибка (failed)", "pill-danger"],
+  };
+  const deliveryStatusLabels = {
+    delivered: ["Доставлено", "pill-ok"],
+    failed: ["Ошибка", "pill-danger"],
+    skipped: ["Пропущено", "pill-muted"],
+  };
 
   function hasPerm(perm) {
     if (!currentAuth) return true;
@@ -95,6 +158,10 @@
       const headers = Object.assign({}, opts.headers || {});
       const token = getToken();
       if (token) headers["X-API-Token"] = token;
+      if (isWrite) {
+        const csrf = getCsrfToken();
+        if (csrf && !headers["X-CSRF-Token"]) headers["X-CSRF-Token"] = csrf;
+      }
       return fetch(path, Object.assign({ credentials: "same-origin" }, opts, { headers }));
     };
     let res = await send();
@@ -208,9 +275,13 @@
     if (name === "exceptions") loadExceptions();
     if (name === "catalog") loadCatalog();
     if (name === "audit-log") loadAuditLog();
+    if (name === "scheduler") loadScheduler();
+    if (name === "integrations") loadIntegrations();
   }
 
   document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+  const _initHash = (window.location.hash || "").replace(/^#/, "");
+  if (_initHash && document.getElementById("tab-" + _initHash)) { switchTab(_initHash); }
   document.querySelectorAll("[data-jump]").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.jump)));
   $("btn-refresh").addEventListener("click", () => refreshAll());
 
@@ -224,42 +295,210 @@
     reopened: "Reopened",
   };
 
+  function overviewParams() {
+    const params = new URLSearchParams();
+    params.set("period_days", String(overviewPeriod));
+    const env = $("ov-env") ? $("ov-env").value : "";
+    const src = $("ov-source") ? $("ov-source").value : "all";
+    const q = $("ov-search") ? $("ov-search").value.trim() : "";
+    if (env) params.set("environment", env);
+    if (src) params.set("data_source", src);
+    if (q) params.set("search", q);
+    return params;
+  }
+
   async function loadOverview() {
-    const [stats, servers] = await Promise.all([api("/api/v1/dashboard/stats"), api("/api/v1/servers")]);
+    const params = overviewParams();
+    const srvParams = new URLSearchParams();
+    if (params.get("environment")) srvParams.set("environment", params.get("environment"));
+    if (params.get("data_source")) srvParams.set("data_source", params.get("data_source"));
+    if (params.get("search")) srvParams.set("search", params.get("search"));
+
+    const [stats, servers] = await Promise.all([
+      api("/api/v1/dashboard/stats?" + params.toString()),
+      api("/api/v1/servers?" + srvParams.toString()),
+    ]);
     cachedServers = servers;
 
-    $("kpi-servers").textContent = stats.servers_count;
-    $("kpi-scans-sub").textContent = "Сканов в истории: " + stats.total_scans;
-    $("kpi-checks").textContent = stats.checks_count;
-    $("kpi-compliance").textContent = stats.compliance_pct + "%";
-    $("kpi-compliance-bar").style.width = stats.compliance_pct + "%";
+    const hasScans = stats.scans_count > 0;
+    $("kpi-servers").textContent = String(stats.servers_count);
+    $("kpi-scans-sub").textContent = "Сканов за период: " + stats.scans_count;
+    $("kpi-checks").textContent = String(stats.rules_count ?? stats.checks_count);
+
+    if (stats.avg_effective_score === null || stats.avg_effective_score === undefined) {
+      $("kpi-compliance").textContent = "Нет данных";
+      $("kpi-compliance-bar").style.width = "0%";
+    } else {
+      const deltaTxt =
+        stats.score_delta === null || stats.score_delta === undefined
+          ? ""
+          : stats.score_delta > 0
+          ? " (+" + stats.score_delta + "%)"
+          : stats.score_delta < 0
+          ? " (" + stats.score_delta + "%)"
+          : " (0%)";
+      $("kpi-compliance").textContent = stats.avg_effective_score + "%" + deltaTxt;
+      $("kpi-compliance-bar").style.width = stats.avg_effective_score + "%";
+    }
     if ($("kpi-raw-compliance-sub")) {
       $("kpi-raw-compliance-sub").textContent =
-        "Фактический аудит (без исключений): " + stats.raw_compliance_pct + "%";
+        stats.avg_raw_score === null || stats.avg_raw_score === undefined
+          ? "Фактический аудит: нет данных"
+          : "Фактический аудит (без исключений): " + stats.avg_raw_score + "%";
     }
-    $("kpi-critical").textContent = stats.critical_findings;
+
+    $("kpi-critical").textContent = hasScans ? String(stats.critical_open) : "Нет данных";
     if ($("kpi-overdue-sub")) {
       $("kpi-overdue-sub").textContent =
         "Просрочено по SLA: " + (stats.overdue_cases_count || 0) + " из " + (stats.open_cases_count || 0);
     }
-    $("kpi-remediated").textContent = stats.remediated_findings;
-    $("kpi-expired-exc").textContent = stats.expired_exceptions;
+    $("kpi-remediated").textContent = hasScans ? String(stats.remediated_findings) : "Нет данных";
+    $("kpi-expired-exc").textContent = String(stats.expired_exceptions);
     $("kpi-active-exc-sub").textContent =
       "Действующих: " + stats.active_exceptions + " · На согласовании: " + (stats.pending_exceptions || 0);
 
+    if ($("kpi-mttr")) {
+      $("kpi-mttr").textContent =
+        stats.mttr_hours === null || stats.mttr_hours === undefined
+          ? "Нет данных"
+          : stats.mttr_hours + " ч";
+      $("kpi-mttr-sample").textContent =
+        "Закрытых задач в выборке: " + (stats.mttr_resolved_sample_size || 0) +
+        " · Закрыто кейсов: " + (stats.resolved_cases_count || 0);
+      $("kpi-mttr-explain").textContent = stats.mttr_explanation || "";
+    }
+
+    if ($("kpi-stale-servers")) {
+      $("kpi-stale-servers").textContent =
+        stats.servers_count === 0 ? "Нет данных" : "Устаревших: " + (stats.stale_servers_count || 0);
+      $("kpi-source-split").textContent =
+        "Рабочих сканов: " + (stats.real_scans_count || 0) + " · Демо-сканов: " + (stats.demo_scans_count || 0);
+    }
+
     $("demo-badge").classList.toggle("hidden", !stats.has_demo_data);
-    $("empty-state").classList.toggle("hidden", stats.servers_count > 0);
+    $("empty-state").classList.toggle("hidden", stats.servers_count > 0 || Boolean(params.get("search") || params.get("environment") || params.get("data_source") !== "all"));
+
+    // Environment breakdown cards
+    if ($("env-breakdown")) {
+      const envs = stats.environment_breakdown || [];
+      $("env-breakdown").innerHTML = envs
+        .map((e) => {
+          const score = e.avg_effective_score === null || e.avg_effective_score === undefined ? "Нет данных" : e.avg_effective_score + "%";
+          const pill = e.critical_open > 0 ? "pill-danger" : e.servers_count === 0 ? "pill-muted" : "pill-ok";
+          const statusTxt = e.critical_open > 0 ? "Риск: Critical " + e.critical_open : e.servers_count === 0 ? "Нет серверов" : "Без Critical";
+          return (
+            '<div class="env-card"><div class="env-card-head"><span>' + esc(e.label || e.environment) +
+            '</span><span class="status-pill ' + pill + '">' + esc(statusTxt) + '</span></div>' +
+            '<div class="env-metrics"><span>Серверов: <strong>' + e.servers_count + '</strong></span>' +
+            '<span>Оценка: <strong>' + esc(score) + '</strong></span>' +
+            '<span>Просрочки SLA: <strong>' + (e.overdue_cases || 0) + '</strong></span></div></div>'
+          );
+        })
+        .join("");
+    }
+
+    // Trend chart
+    if ($("trend-period-label")) {
+      $("trend-period-label").textContent = "За " + (stats.period_days || overviewPeriod) + " дн.";
+    }
+    if ($("trend-chart")) {
+      const series = stats.trend_series || [];
+      if (!series.length) {
+        $("trend-chart").innerHTML = '<p class="muted">За выбранный период и фильтры сканов нет (нет данных).</p>';
+      } else {
+        const W = 560, H = 210, padL = 42, padR = 24, padT = 24, padB = 30;
+        const scores = series.map((pt) => Number(pt.avg_effective_score ?? pt.avg_raw_score ?? 0));
+        const minVal = Math.min(...scores);
+        const yMin = Math.max(0, Math.floor((minVal - 6) / 5) * 5);
+        const yMax = 100;
+        const ySpan = Math.max(10, yMax - yMin);
+        const plotW = W - padL - padR;
+        const plotH = H - padT - padB;
+        const xAt = (i) => series.length === 1 ? padL + plotW / 2 : padL + (i / (series.length - 1)) * plotW;
+        const yAt = (v) => padT + ((yMax - Math.max(yMin, Math.min(yMax, v))) / ySpan) * plotH;
+
+        const ticks = [yMin, Math.round(yMin + ySpan / 2), yMax];
+        const gridSvg = ticks.map((t) => {
+          const y = yAt(t).toFixed(1);
+          return '<line class="trend-grid-line" x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '"/>' +
+                 '<text class="trend-axis-label" x="' + (padL - 8) + '" y="' + (Number(y) + 4) + '" text-anchor="end">' + t + '%</text>';
+        }).join("");
+
+        const pts = series.map((pt, i) => ({
+          x: xAt(i),
+          y: yAt(scores[i]),
+          val: scores[i],
+          date: String(pt.date || ""),
+          label: String(pt.date || "").slice(5),
+          scans: pt.scans_count ?? pt.scans ?? 0,
+        }));
+
+        const polyPoints = pts.map((p) => p.x.toFixed(1) + "," + p.y.toFixed(1)).join(" ");
+        const areaPath = pts.length >= 2
+          ? "M " + pts[0].x.toFixed(1) + " " + (padT + plotH).toFixed(1) + " " +
+            pts.map((p) => "L " + p.x.toFixed(1) + " " + p.y.toFixed(1)).join(" ") +
+            " L " + pts[pts.length - 1].x.toFixed(1) + " " + (padT + plotH).toFixed(1) + " Z"
+          : "";
+
+        const dotsSvg = pts.map((p) =>
+          '<g>' +
+          '<circle class="trend-dot" cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="4.5">' +
+          '<title>' + esc(p.date) + ': соответствие ' + p.val + '%, сканов ' + p.scans + '</title></circle>' +
+          '<text class="trend-value-label" x="' + p.x.toFixed(1) + '" y="' + (p.y - 10).toFixed(1) + '" text-anchor="middle">' + p.val + '%</text>' +
+          '<text class="trend-axis-label" x="' + p.x.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle">' + esc(p.label) + '</text>' +
+          '</g>'
+        ).join("");
+
+        $("trend-chart").innerHTML =
+          '<svg class="trend-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Динамика соответствия политикам">' +
+          '<defs><linearGradient id="trendGrad" x1="0" y1="0" x2="0" y2="1">' +
+          '<stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>' +
+          '<stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>' +
+          '</linearGradient></defs>' +
+          gridSvg +
+          (areaPath ? '<path d="' + areaPath + '" fill="url(#trendGrad)"/>' : '') +
+          (pts.length >= 2 ? '<polyline class="trend-line" points="' + polyPoints + '"/>' : '') +
+          dotsSvg +
+          '</svg>';
+      }
+    }
+
+    // Problem servers
+    if ($("problem-servers-body")) {
+      const probs = stats.problem_servers || [];
+      $("problem-servers-body").innerHTML = probs.length
+        ? probs
+            .slice(0, 6)
+            .map((p) => {
+              const score = p.effective_score === null || p.effective_score === undefined ? "Нет данных" : p.effective_score + "%";
+              const srcTag = p.is_demo ? ' <span class="status-pill pill-warn">Демо</span>' : ' <span class="status-pill pill-info">Рабочий</span>';
+              return (
+                "<tr><td><strong>" + esc(p.hostname) + "</strong>" + srcTag +
+                (p.server_owners === null || p.server_owners === undefined ? "" : '<div class="muted owner-line">Отв.: ' + (p.server_owners.length ? esc(p.server_owners.join(", ")) : "не назначен") + "</div>") +
+                "</td>" +
+                "<td>" + esc(p.environment) + "</td>" +
+                "<td><strong>" + esc(score) + "</strong></td>" +
+                '<td>' + (p.critical_open ? '<span class="sev sev-critical">' + p.critical_open + "</span>" : '<span class="muted">0</span>') + "</td>" +
+                '<td>' + (p.overdue_cases ? '<span class="badge badge-overdue">SLA: ' + p.overdue_cases + "</span>" : '<span class="muted">0</span>') + "</td>" +
+                '<td><button class="btn-link btn-inline" data-history-server="' + p.server_id + '">История</button>' +
+                '<button class="btn-link" data-findings-server="' + p.server_id + '">Нарушения</button></td></tr>'
+              );
+            })
+            .join("")
+        : '<tr><td colspan="6" class="muted">Нет данных по серверам для выбранного фильтра.</td></tr>';
+    }
 
     const sevOrder = [
-      ["critical", "Critical", "var(--critical)"],
-      ["high", "High", "var(--high)"],
-      ["medium", "Medium", "var(--medium)"],
-      ["low", "Low", "var(--low)"],
+      ["critical", sevLabels.critical, "var(--critical)"],
+      ["high", sevLabels.high, "var(--high)"],
+      ["medium", sevLabels.medium, "var(--medium)"],
+      ["low", sevLabels.low, "var(--low)"],
     ];
-    const maxSev = Math.max(1, ...sevOrder.map(([k]) => stats.open_findings_by_severity[k] || 0));
+    const sevDist = stats.severity_distribution || stats.open_findings_by_severity || {};
+    const maxSev = Math.max(1, ...sevOrder.map(([k]) => sevDist[k] || 0));
     $("severity-bars").innerHTML = sevOrder
       .map(([k, label, color]) => {
-        const val = stats.open_findings_by_severity[k] || 0;
+        const val = sevDist[k] || 0;
         const pct = Math.round((val / maxSev) * 100);
         return '<div class="bar-row"><span><span class="sev sev-' + k + '">' + label + '</span></span>' +
           '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%;background:' + color + '"></div></div>' +
@@ -284,8 +523,8 @@
           .slice(0, 6)
           .map(
             (c) =>
-              "<tr><td><code>" + esc(c.check_id) + "</code></td><td>" + esc(c.title) +
-              '</td><td><span class="sev sev-' + esc(c.severity) + '">' + esc(c.severity) +
+              '<tr><td><button class="btn-link" type="button" data-findings-check="' + esc(c.check_id) + '"><code>' + esc(c.check_id) + "</code></button></td><td>" + esc(c.title) +
+              '</td><td><span class="sev sev-' + esc(c.severity) + '">' + esc(sevLabels[c.severity] || c.severity) +
               "</span></td><td><strong>" + c.affected_servers + "</strong></td></tr>"
           )
           .join("")
@@ -303,8 +542,9 @@
           .slice(0, 6)
           .map(
             (d) =>
-              "<tr><td>" + esc(d.hostname) + "</td><td><code>" + esc(d.check_id) +
-              '</code></td><td><span class="st st-' + esc(d.change_type) + '">' +
+              '<tr><td><button class="btn-link" type="button" data-history-server="' + d.server_id + '">' + esc(d.hostname) +
+              '</button></td><td><button class="btn-link" type="button" data-findings-check="' + esc(d.check_id) + '"><code>' + esc(d.check_id) +
+              '</code></button></td><td><span class="st st-' + esc(d.change_type) + '">' +
               (driftLabels[d.change_type] || esc(d.change_type)) + '</span> <span class="muted">' +
               esc(d.old_status || "") + "→" + esc(d.new_status || "") + '</span></td><td class="muted">' +
               fmtDate(d.detected_at) + "</td></tr>"
@@ -314,6 +554,12 @@
 
     renderServersTables(servers);
     populateServerSelects(servers);
+  }
+
+  function ownersCell(owners) {
+    if (owners === null || owners === undefined) return '<span class="muted" title="Недоступно для вашей роли">Скрыто</span>';
+    if (!owners.length) return '<span class="muted">Не назначен</span>';
+    return esc(owners.join(", "));
   }
 
   function scoreClass(v) {
@@ -344,6 +590,7 @@
               "<tr><td><strong>" + esc(s.hostname) + '</strong><div class="muted">' + esc(s.os_name) +
               (s.ip_address ? " · " + esc(s.ip_address) : "") + "</div></td>" +
               "<td>" + esc(s.environment) + '<div class="muted">' + esc(s.role) + "</div></td>" +
+              "<td>" + ownersCell(s.owners) + "</td>" +
               "<td>" + scoreStr + "</td><td>" + delta + "</td>" +
               "<td>" + (s.critical_open ? '<span class="sev sev-critical">' + s.critical_open + "</span>" : '<span class="muted">0</span>') + "</td>" +
               "<td>" + (s.high_open ? '<span class="sev sev-high">' + s.high_open + "</span>" : '<span class="muted">0</span>') + "</td>" +
@@ -354,7 +601,7 @@
             );
           })
           .join("")
-      : '<tr><td colspan="10" class="muted">Серверы не найдены.</td></tr>';
+      : '<tr><td colspan="11" class="muted">Серверы не найдены.</td></tr>';
 
     $("servers-count-label").textContent = "Всего: " + servers.length;
     $("servers-list-body").innerHTML = servers.length
@@ -377,6 +624,8 @@
       ["filter-server", "Все серверы"],
       ["drift-filter-server", "Все серверы"],
       ["exc-server", "Глобально (все серверы)"],
+      ["sched-server", "— не выбран —"],
+      ["rep-server", "Все доступные серверы"],
     ];
     for (const [id, firstLabel] of fills) {
       const el = $(id);
@@ -421,6 +670,37 @@
   }
 
   document.addEventListener("click", (ev) => {
+    const fSrvBtn = ev.target.closest("[data-findings-server]");
+    if (fSrvBtn) {
+      switchTab("findings");
+      if ($("filter-server")) $("filter-server").value = fSrvBtn.getAttribute("data-findings-server");
+      loadFindings();
+      return;
+    }
+    const fChkBtn = ev.target.closest("[data-findings-check]");
+    if (fChkBtn) {
+      switchTab("findings");
+      if ($("filter-search")) $("filter-search").value = fChkBtn.getAttribute("data-findings-check");
+      loadFindings();
+      return;
+    }
+    const toggleSchedBtn = ev.target.closest("[data-toggle-schedule]");
+    if (toggleSchedBtn) {
+      const [sid, curEnabled] = toggleSchedBtn.getAttribute("data-toggle-schedule").split("|");
+      api("/api/v1/scheduler/schedules/" + sid, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: curEnabled !== "true" }),
+      })
+        .then(() => loadScheduler())
+        .catch((err) => alert("Ошибка обновления расписания: " + err.message));
+      return;
+    }
+    const exportBtn = ev.target.closest("[data-export-kind]");
+    if (exportBtn) {
+      downloadReport(exportBtn.getAttribute("data-export-kind"), exportBtn.getAttribute("data-export-fmt"));
+      return;
+    }
     const histBtn = ev.target.closest("[data-history-server]");
     if (histBtn) {
       switchTab("servers");
@@ -912,6 +1192,285 @@
       msg.classList.add("err");
     }
   });
+
+  // --- OVERVIEW FILTERS (v1.2) ---
+  document.querySelectorAll(".period-pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      overviewPeriod = Number(btn.getAttribute("data-period") || "30");
+      document.querySelectorAll(".period-pill").forEach((b) => b.classList.toggle("active", b === btn));
+      loadOverview();
+    });
+  });
+  ["ov-env", "ov-source"].forEach((id) => {
+    if ($(id)) $(id).addEventListener("change", () => loadOverview());
+  });
+  let searchTimer = null;
+  if ($("ov-search")) {
+    $("ov-search").addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => loadOverview(), 250);
+    });
+  }
+  if ($("ov-reset-filters")) {
+    $("ov-reset-filters").addEventListener("click", () => {
+      overviewPeriod = 30;
+      document.querySelectorAll(".period-pill").forEach((b) => b.classList.toggle("active", b.getAttribute("data-period") === "30"));
+      if ($("ov-env")) $("ov-env").value = "";
+      if ($("ov-source")) $("ov-source").value = "all";
+      if ($("ov-search")) $("ov-search").value = "";
+      loadOverview();
+    });
+  }
+
+  // --- SCHEDULER, JOBS & FRESHNESS (v1.2) ---
+  async function loadScheduler() {
+    if (!hasPerm("schedules:read")) return;
+    try {
+      const statusQ = $("jobs-status-filter") && $("jobs-status-filter").value ? "?status=" + encodeURIComponent($("jobs-status-filter").value) : "";
+      const [schedules, freshness, jobs] = await Promise.all([
+        api("/api/v1/scheduler/schedules"),
+        api("/api/v1/scheduler/freshness"),
+        api("/api/v1/scheduler/jobs" + statusQ),
+      ]);
+
+      $("schedules-body").innerHTML = schedules.length
+        ? schedules
+            .map((s) => {
+              const target = s.server_hostname || s.target_group || s.target_type;
+              const cadence = s.cron_expr ? "cron: " + s.cron_expr : "каждые " + s.interval_minutes + " мин";
+              const stPill = s.enabled ? '<span class="status-pill pill-ok">Активно</span>' : '<span class="status-pill pill-muted">Пауза</span>';
+              const actionBtn = hasPerm("schedules:manage")
+                ? '<button type="button" class="btn btn-secondary btn-xs" data-toggle-schedule="' + s.id + "|" + String(s.enabled) + '">' + (s.enabled ? "Пауза" : "Включить") + "</button>"
+                : "";
+              return (
+                "<tr><td><strong>" + esc(s.name) + "</strong></td><td>" + esc(target) +
+                "</td><td><code>" + esc(cadence) + "</code></td><td>" + esc(s.timezone) +
+                '</td><td class="muted">' + fmtDate(s.next_run_at) + "</td><td>" + stPill + "</td><td>" + actionBtn + "</td></tr>"
+              );
+            })
+            .join("")
+        : '<tr><td colspan="7" class="muted">Расписаний пока нет.</td></tr>';
+
+      const staleCount = freshness.filter((f) => f.is_stale).length;
+      if ($("freshness-summary")) {
+        $("freshness-summary").textContent = "Устаревших серверов: " + staleCount + " из " + freshness.length;
+      }
+      $("freshness-body").innerHTML = freshness.length
+        ? freshness
+            .map((f) => {
+              const ageVal = f.hours_since_last_scan ?? f.age_hours;
+              const age = ageVal === null || ageVal === undefined ? "Нет данных" : Number(ageVal).toFixed(1) + " ч";
+              const pill = f.last_success_at === null
+                ? '<span class="status-pill pill-muted">Нет сканов</span>'
+                : f.is_stale
+                ? '<span class="status-pill pill-danger">Устарел</span>'
+                : '<span class="status-pill pill-ok">Актуален</span>';
+              return (
+                '<tr><td><button class="btn-link" type="button" data-history-server="' + f.server_id + '">' + esc(f.hostname) +
+                "</button></td><td>" + esc(f.environment) + '</td><td class="muted">' + fmtDate(f.last_success_at) +
+                "</td><td>" + esc(age) + "</td><td>" + (f.failure_count || 0) + "</td><td>" + pill + "</td></tr>"
+              );
+            })
+            .join("")
+        : '<tr><td colspan="6" class="muted">Серверов нет.</td></tr>';
+
+      $("jobs-body").innerHTML = jobs.length
+        ? jobs
+            .map((j) => {
+              const [lbl, cls] = jobStatusLabels[j.status] || [j.status, "pill-muted"];
+              return (
+                "<tr><td><code>" + esc(j.run_id) + "</code></td><td>" + esc(j.job_type) +
+                "</td><td>" + esc(j.server_hostname || "—") +
+                '</td><td><span class="status-pill ' + cls + '">' + esc(lbl) + "</span></td>" +
+                "<td>" + j.attempt + " / " + j.max_retries + '</td><td class="muted">' + fmtDate(j.next_retry_at) +
+                '</td><td class="muted">' + esc(j.error_message || (j.result && Object.keys(j.result).length ? JSON.stringify(j.result).slice(0, 100) : "—")) + "</td></tr>"
+              );
+            })
+            .join("")
+        : '<tr><td colspan="7" class="muted">Очередь задач пуста.</td></tr>';
+    } catch (err) {
+      if ($("jobs-body")) $("jobs-body").innerHTML = '<tr><td colspan="7" class="form-msg err">' + esc(err.message) + "</td></tr>";
+    }
+  }
+
+  if ($("jobs-status-filter")) $("jobs-status-filter").addEventListener("change", loadScheduler);
+  if ($("btn-reload-scheduler")) $("btn-reload-scheduler").addEventListener("click", loadScheduler);
+  if ($("btn-worker-tick")) {
+    $("btn-worker-tick").addEventListener("click", async () => {
+      try {
+        await api("/api/v1/scheduler/worker/tick", { method: "POST" });
+        await loadScheduler();
+      } catch (err) {
+        alert("Ошибка запуска воркера: " + err.message);
+      }
+    });
+  }
+  if ($("form-schedule")) {
+    $("form-schedule").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const msg = $("sched-msg");
+      msg.textContent = "Сохранение...";
+      msg.className = "form-msg";
+      try {
+        const sid = $("sched-server").value;
+        await api("/api/v1/scheduler/schedules", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: $("sched-name").value.trim(),
+            target_type: $("sched-target-type").value,
+            server_id: sid ? Number(sid) : null,
+            target_group: $("sched-group").value.trim() || null,
+            interval_minutes: Number($("sched-interval").value || "1440"),
+            cron_expr: $("sched-cron").value.trim(),
+            timezone: $("sched-tz").value.trim() || "Europe/Moscow",
+            max_retries: Number($("sched-retries").value || "3"),
+          }),
+        });
+        msg.textContent = "Расписание создано.";
+        msg.classList.add("ok");
+        $("form-schedule").reset();
+        $("sched-tz").value = "Europe/Moscow";
+        $("sched-interval").value = "1440";
+        $("sched-retries").value = "3";
+        await loadScheduler();
+      } catch (err) {
+        msg.textContent = "Ошибка: " + err.message;
+        msg.classList.add("err");
+      }
+    });
+  }
+
+  // --- INTEGRATIONS & DELIVERIES (v1.2) ---
+  async function loadIntegrations() {
+    if (!hasPerm("integrations:read")) return;
+    try {
+      const params = new URLSearchParams();
+      if ($("deliv-channel-filter") && $("deliv-channel-filter").value) params.set("channel", $("deliv-channel-filter").value);
+      if ($("deliv-status-filter") && $("deliv-status-filter").value) params.set("status", $("deliv-status-filter").value);
+
+      const [channels, schema, deliveries] = await Promise.all([
+        api("/api/v1/integrations/channels"),
+        api("/api/v1/integrations/siem-schema"),
+        api("/api/v1/integrations/deliveries?" + params.toString()),
+      ]);
+
+      $("channels-grid").innerHTML = channels
+        .map((ch) => {
+          const pill = ch.enabled
+            ? '<span class="status-pill pill-ok">Включён</span>'
+            : '<span class="status-pill pill-muted">Отключён</span>';
+          return (
+            '<div class="channel-card"><div class="env-card-head"><span>' + esc(ch.channel.toUpperCase()) +
+            "</span>" + pill + '</div><div class="env-metrics">' +
+            "<span>Доставлено: <strong>" + ch.delivered_count + "</strong></span>" +
+            "<span>Ошибок: <strong>" + ch.failed_count + "</strong></span></div>" +
+            (ch.last_error ? '<div class="muted mt-8">Последняя ошибка: ' + esc(ch.last_error).slice(0, 90) + "</div>" : "") +
+            "</div>"
+          );
+        })
+        .join("");
+
+      if ($("siem-schema-box")) {
+        $("siem-schema-box").innerHTML =
+          "<strong>SIEM-схема v" + esc(schema.schema_version) + "</strong> · Форматы: " +
+          esc((schema.formats || []).join(", ")) + "<br />" +
+          "Исключённые данные (конфиденциальность): <code>" + esc((schema.excluded_data || []).join(", ")) + "</code>";
+      }
+
+      $("deliveries-body").innerHTML = deliveries.length
+        ? deliveries
+            .map((d) => {
+              const [lbl, cls] = deliveryStatusLabels[d.status] || [d.status, "pill-muted"];
+              return (
+                '<tr><td class="muted">' + fmtDate(d.created_at) + "</td><td><strong>" + esc(d.channel) +
+                "</strong></td><td><code>" + esc(d.event_type) + '</code></td><td><span class="sev sev-' + esc(d.severity) +
+                '">' + esc(sevLabels[d.severity] || d.severity) + '</span></td><td><span class="status-pill ' + cls +
+                '">' + esc(lbl) + '</span></td><td class="muted">' + esc(d.external_ref || d.error_message || "—") + "</td></tr>"
+              );
+            })
+            .join("")
+        : '<tr><td colspan="6" class="muted">Записей о доставке пока нет.</td></tr>';
+    } catch (err) {
+      if ($("deliveries-body")) $("deliveries-body").innerHTML = '<tr><td colspan="6" class="form-msg err">' + esc(err.message) + "</td></tr>";
+    }
+  }
+
+  ["deliv-channel-filter", "deliv-status-filter"].forEach((id) => {
+    if ($(id)) $(id).addEventListener("change", loadIntegrations);
+  });
+
+  if ($("form-test-dispatch")) {
+    $("form-test-dispatch").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const msg = $("disp-msg");
+      msg.textContent = "Отправка...";
+      msg.className = "form-msg";
+      try {
+        const rows = await api("/api/v1/integrations/dispatch-test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            event_type: $("disp-event-type").value,
+            severity: $("disp-severity").value,
+            hostname: $("disp-hostname").value.trim() || "prod-app-01",
+            summary: $("disp-summary").value.trim(),
+          }),
+        });
+        msg.textContent = rows.length ? "Обработано каналов: " + rows.length : "Все каналы отключены (0 отправок).";
+        msg.classList.add("ok");
+        await loadIntegrations();
+      } catch (err) {
+        msg.textContent = "Ошибка: " + err.message;
+        msg.classList.add("err");
+      }
+    });
+  }
+
+  // --- REPORTS EXPORT (v1.2) ---
+  async function downloadReport(kind, fmt) {
+    const msg = $("rep-msg");
+    if (msg) {
+      msg.textContent = "Формирование отчёта (" + kind + " / " + fmt.toUpperCase() + ")...";
+      msg.className = "form-msg";
+    }
+    try {
+      const params = new URLSearchParams();
+      params.set("format", fmt);
+      params.set("period_days", $("rep-period") ? $("rep-period").value : "30");
+      if ($("rep-env") && $("rep-env").value) params.set("environment", $("rep-env").value);
+      if ($("rep-server") && $("rep-server").value) params.set("server_id", $("rep-server").value);
+      if (kind === "technical" && $("rep-severity") && $("rep-severity").value) params.set("severity", $("rep-severity").value);
+      if ($("rep-source") && $("rep-source").value) params.set("data_source", $("rep-source").value);
+
+      const headers = {};
+      const token = getToken();
+      if (token) headers["X-API-Token"] = token;
+      const res = await fetch("/api/v1/exports/reports/" + kind + "?" + params.toString(), {
+        credentials: "same-origin",
+        headers,
+      });
+      if (!res.ok) throw new Error(await readError(res));
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "isp-" + kind + "-report." + fmt;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      if (msg) {
+        msg.textContent = "Отчёт isp-" + kind + "-report." + fmt + " сформирован и скачан.";
+        msg.classList.add("ok");
+      }
+    } catch (err) {
+      if (msg) {
+        msg.textContent = "Ошибка экспорта: " + err.message;
+        msg.classList.add("err");
+      }
+    }
+  }
 
   async function refreshAll() {
     try {

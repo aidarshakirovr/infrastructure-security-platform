@@ -63,10 +63,15 @@ def _bootstrap_admin_and_servers(client: TestClient) -> tuple[int, int]:
     return srv1_id, srv2_id
 
 
-def _login(client: TestClient, username: str, password: str) -> None:
+def _login(client: TestClient, username: str, password: str) -> str:
     client.cookies.clear()
+    client.headers.pop("X-CSRF-Token", None)
     r = client.post("/api/v1/auth/login", json={"username": username, "password": password})
     assert r.status_code == 200, r.text
+    csrf = r.json().get("csrf_token") or ""
+    assert csrf
+    client.headers["X-CSRF-Token"] = csrf
+    return csrf
 
 
 def test_rbac_matrix_all_five_roles_and_server_scoping(client: TestClient, monkeypatch):
@@ -202,7 +207,7 @@ def test_reversible_role_changes_logout_and_session_revocation(client: TestClien
     ).json()
 
     # Логин под bob (read_only): экспорт запрещён
-    _login(client, "bob", "BobPassword123!")
+    bob_csrf = _login(client, "bob", "BobPassword123!")
     bob_cookie = client.cookies.get(settings.session_cookie_name)
     assert bob_cookie
     assert client.get("/api/v1/exports/servers?format=json").status_code == 403
@@ -225,6 +230,8 @@ def test_reversible_role_changes_logout_and_session_revocation(client: TestClien
     # Права bob немедленно отозваны обратно
     client.cookies.clear()
     client.cookies.set(settings.session_cookie_name, bob_cookie)
+    client.cookies.set(settings.csrf_cookie_name, bob_csrf)
+    client.headers["X-CSRF-Token"] = bob_csrf
     assert client.get("/api/v1/exports/servers?format=json").status_code == 403
 
     # Выход из системы (logout) делает токен сессии недействительным

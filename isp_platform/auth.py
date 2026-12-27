@@ -70,6 +70,11 @@ ALL_PERMISSIONS = frozenset({
     "admin:users",
     "admin:service_accounts",
     "admin:policies",
+    "schedules:read",
+    "schedules:manage",
+    "integrations:read",
+    "integrations:manage",
+    "metrics:read",
 })
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
@@ -88,6 +93,10 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
         "exceptions:manage",
         "exports:read",
         "audit_log:read",
+        "schedules:read",
+        "schedules:manage",
+        "integrations:read",
+        "metrics:read",
     }),
     ROLE_SECURITY_AUDITOR: frozenset({
         "servers:read",
@@ -96,12 +105,16 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
         "exceptions:read",
         "exports:read",
         "audit_log:read",
+        "schedules:read",
+        "integrations:read",
+        "metrics:read",
     }),
     ROLE_READ_ONLY: frozenset({
         "servers:read",
         "findings:read",
         "drift:read",
         "exceptions:read",
+        "schedules:read",
     }),
     ROLE_INFRASTRUCTURE_OWNER: frozenset({
         "servers:read",
@@ -111,6 +124,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
         "exceptions:read",
         "exceptions:request",
         "exports:read",
+        "schedules:read",
     }),
 }
 
@@ -162,8 +176,81 @@ def is_production() -> bool:
     return settings.app_env.strip().lower() in _PRODUCTION_ENVS
 
 
+ALLOWED_OIDC_ALGS: tuple[str, ...] = (
+    "RS256",
+    "RS384",
+    "RS512",
+    "ES256",
+    "ES384",
+    "ES512",
+    "PS256",
+    "PS384",
+    "PS512",
+)
+CSRF_HEADER = "X-CSRF-Token"
+_CSRF_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
 def is_auth_enforced_for_reads() -> bool:
-    return bool(settings.oidc_enabled or settings.auth_required)
+    return bool(settings.oidc_enabled or settings.auth_required or is_production())
+
+
+def cookie_is_secure(request: Request) -> bool:
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return bool(
+        settings.session_cookie_secure
+        or is_production()
+        or request.url.scheme == "https"
+        or forwarded_proto == "https"
+    )
+
+
+def verify_csrf(request: Request, db: Session, principal: Principal) -> None:
+    """Защита от CSRF для операций записи при cookie-аутентификации (double-submit + проверка Origin)."""
+    if principal.auth_method != "session" or request.method.upper() not in _CSRF_METHODS:
+        return
+
+    cookie_token = request.cookies.get(settings.csrf_cookie_name, "").strip()
+    header_token = request.headers.get(CSRF_HEADER, "").strip()
+    if not cookie_token or not header_token or not hmac.compare_digest(cookie_token, header_token):
+        record_audit_event(
+            db,
+            actor_id=principal.actor_id,
+            actor_role=principal.role,
+            action="auth.csrf_denied",
+            object_type="api",
+            object_id=request.url.path,
+            result="denied",
+            request=request,
+            details={"reason": "csrf_token_mismatch", "method": request.method},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Отсутствует или недействительный CSRF-токен (заголовок X-CSRF-Token)",
+        )
+
+    origin = request.headers.get("origin", "").strip()
+    if origin:
+        forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        req_scheme = forwarded_proto or request.url.scheme
+        self_origin = f"{req_scheme}://{request.url.netloc}".rstrip("/")
+        allowed = {self_origin, *(o.rstrip("/") for o in settings.cors_origins_list)}
+        if origin.rstrip("/") not in allowed:
+            record_audit_event(
+                db,
+                actor_id=principal.actor_id,
+                actor_role=principal.role,
+                action="auth.csrf_denied",
+                object_type="api",
+                object_id=request.url.path,
+                result="denied",
+                request=request,
+                details={"reason": "origin_mismatch", "origin": origin},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Недопустимый заголовок Origin для операции записи",
+            )
 
 
 def hash_token(raw_token: str) -> str:
@@ -365,14 +452,23 @@ def _fetch_jwks(jwks_uri: str) -> dict[str, Any]:
 
 
 def verify_oidc_jwt(token: str, *, expected_nonce: str | None = None, verify_aud: bool = True) -> dict[str, Any]:
+    allowed_issuers = [s.rstrip("/") for s in (settings.oidc_issuer_url, settings.oidc_internal_issuer_url) if s.strip()]
+    if not allowed_issuers:
+        raise ValueError("OIDC_ISSUER_URL не настроен")
+    if verify_aud and not settings.oidc_client_id.strip():
+        raise ValueError("OIDC_CLIENT_ID не настроен")
+
+    header = jwt.get_unverified_header(token)
+    alg = str(header.get("alg") or "")
+    if alg not in ALLOWED_OIDC_ALGS:
+        raise ValueError(f"Недопустимый алгоритм подписи JWT: {alg or '<empty>'}")
+    kid = header.get("kid")
+
     discovery = _fetch_oidc_discovery()
     jwks_uri = discovery.get("jwks_uri")
     if not jwks_uri:
         raise ValueError("В OIDC discovery отсутствует jwks_uri")
     jwks = _fetch_jwks(jwks_uri)
-    header = jwt.get_unverified_header(token)
-    kid = header.get("kid")
-    alg = header.get("alg", "RS256")
     key_dict = next((k for k in jwks.get("keys", []) if not kid or k.get("kid") == kid), None)
     if not key_dict:
         with _JWKS_LOCK:
@@ -381,19 +477,25 @@ def verify_oidc_jwt(token: str, *, expected_nonce: str | None = None, verify_aud
         key_dict = next((k for k in jwks.get("keys", []) if not kid or k.get("kid") == kid), None)
     if not key_dict:
         raise ValueError("Ключ подписи OIDC не найден в JWKS")
+    if key_dict.get("alg") and key_dict.get("alg") != alg:
+        raise ValueError("Несовпадение алгоритма заголовка JWT и ключа JWKS")
 
     public_key = jwt.PyJWK.from_dict(key_dict).key
-    allowed_issuers = [s.rstrip("/") for s in (settings.oidc_issuer_url, settings.oidc_internal_issuer_url) if s]
-    options = {"verify_aud": verify_aud and bool(settings.oidc_client_id), "verify_iss": False}
     claims: dict[str, Any] = jwt.decode(
         token,
         public_key,
-        algorithms=[alg],
+        algorithms=list(ALLOWED_OIDC_ALGS),
         audience=settings.oidc_client_id if verify_aud else None,
-        options=options,  # type: ignore[arg-type]
+        options={
+            "require": ["exp", "iss", "sub"],
+            "verify_signature": True,
+            "verify_exp": True,
+            "verify_aud": verify_aud,
+            "verify_iss": False,
+        },
     )
     iss = str(claims.get("iss", "")).rstrip("/")
-    if allowed_issuers and iss not in allowed_issuers:
+    if iss not in allowed_issuers:
         raise ValueError("Недопустимый issuer (iss) в OIDC-токене")
     if expected_nonce is not None and claims.get("nonce") != expected_nonce:
         raise ValueError("Несовпадение nonce в OIDC-токене")
@@ -564,7 +666,7 @@ def _try_oidc_bearer_auth(raw_token: str, db: Session) -> Principal | None:
     if not settings.oidc_enabled or raw_token.count(".") != 2:
         return None
     try:
-        claims = verify_oidc_jwt(raw_token, verify_aud=False)
+        claims = verify_oidc_jwt(raw_token, verify_aud=True)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -683,6 +785,9 @@ def require_permission(permission: str, *, is_write: bool = False):
                     if (not _configured_bootstrap_token() and not is_production())
                     else _anonymous_read_principal()
                 )
+
+        if is_write:
+            verify_csrf(request, db, principal)
 
         if not principal.has_permission(permission):
             record_audit_event(

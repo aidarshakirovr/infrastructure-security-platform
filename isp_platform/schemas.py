@@ -24,6 +24,7 @@ class ScanIngestRequest(BaseModel):
     server: ServerMetadata | None = None
     scanned_at: datetime | None = None
     is_demo: bool = False
+    run_id: str | None = Field(default=None, max_length=128)
 
 
 class LocalScanRunRequest(BaseModel):
@@ -35,6 +36,8 @@ class LocalScanRunRequest(BaseModel):
     role: str = "linux-server"
     os_name: str = "Ubuntu Linux"
     ip_address: str | None = None
+    tags: str = ""
+    run_id: str | None = Field(default=None, max_length=128)
     only: list[str] | None = None
     skip: list[str] | None = None
     min_severity: Literal["low", "medium", "high", "critical"] | None = None
@@ -193,6 +196,9 @@ class ScanSummaryOut(BaseModel):
     waived_count: int = 0
     privileged: bool
     is_demo: bool
+    run_id: str | None = None
+    deduplicated: bool = False
+    duration_ms: int | None = None
     drift_summary: dict[str, int] = Field(default_factory=dict)
 
 
@@ -220,8 +226,15 @@ class ServerSummaryOut(BaseModel):
     low_open: int = 0
     waived_count: int = 0
     score_delta: int | None = None
+    fail_count: int = 0
+    warn_count: int = 0
+    pass_count: int = 0
     open_cases_count: int = 0
     overdue_cases_count: int = 0
+    is_demo: bool = False
+    # Закреплённые Infrastructure Owner. Заполняется только для тех, кому разрешено видеть ответственных;
+    # None означает «скрыто для текущего пользователя», [] — «ответственный не назначен».
+    owners: list[str] | None = None
 
 
 class ExceptionHistoryOut(BaseModel):
@@ -295,22 +308,45 @@ class PolicyExceptionOut(BaseModel):
 
 class DashboardStatsOut(BaseModel):
     servers_count: int
-    checks_count: int
-    compliance_pct: int
+    scans_count: int
+    rules_count: int = 138
+    checks_count: int = 138
+    real_scans_count: int = 0
+    demo_scans_count: int = 0
+    has_demo_data: bool = False
+    has_real_data: bool = False
+    data_source: str = "all"
+    period_days: int = 30
+    compliance_pct: int = 0
     raw_compliance_pct: int = 0
-    critical_findings: int
+    critical_findings: int = 0
+    total_scans: int = 0
+    open_findings_by_severity: dict[str, int] = Field(default_factory=dict)
+    avg_raw_score: int | None
+    avg_effective_score: int | None
+    score_delta: int | None = None
+    critical_open: int
+    high_open: int
+    medium_open: int
+    low_open: int
     remediated_findings: int
-    expired_exceptions: int
+    resolved_cases_count: int = 0
     active_exceptions: int
     pending_exceptions: int = 0
-    overdue_cases_count: int = 0
+    expired_exceptions: int
     open_cases_count: int = 0
-    total_scans: int
-    open_findings_by_severity: dict[str, int]
+    overdue_cases_count: int = 0
+    stale_servers_count: int = 0
+    mttr_hours: float | None = None
+    mttr_resolved_sample_size: int = 0
+    mttr_explanation: str = ""
+    severity_distribution: dict[str, int] = Field(default_factory=dict)
+    trend_series: list[dict[str, Any]] = Field(default_factory=list)
+    environment_breakdown: list[dict[str, Any]] = Field(default_factory=list)
+    problem_servers: list[dict[str, Any]] = Field(default_factory=list)
     category_compliance: list[dict[str, Any]]
     recent_drift: list[DriftEventOut]
     top_failing_checks: list[dict[str, Any]]
-    has_demo_data: bool
 
 
 class CheckCatalogItemOut(BaseModel):
@@ -346,6 +382,7 @@ class AuthMeOut(BaseModel):
     oidc_enabled: bool
     local_auth_enabled: bool
     auth_required: bool
+    csrf_token: str | None = None
 
 
 class UserCreateRequest(BaseModel):
@@ -430,3 +467,144 @@ class AuditLogOut(BaseModel):
     result: str
     request_id: str
     details: dict[str, Any]
+
+
+# --- v1.2: Планировщик, очередь задач, свежесть данных ---
+
+class AuditScheduleCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=128)
+    target_type: Literal["server", "group", "sla_check", "exception_expiry", "stale_check"] = "server"
+    server_id: int | None = None
+    target_group: str | None = Field(default=None, max_length=128)
+    cron_expr: str = Field(default="", max_length=64)
+    interval_minutes: int = Field(default=1440, ge=1, le=43200)
+    timezone: str = Field(default="Europe/Moscow", min_length=2, max_length=64)
+    enabled: bool = True
+    max_retries: int = Field(default=3, ge=0, le=10)
+    backoff_seconds: int = Field(default=60, ge=1, le=86400)
+
+
+class AuditScheduleUpdate(BaseModel):
+    cron_expr: str | None = Field(default=None, max_length=64)
+    interval_minutes: int | None = Field(default=None, ge=1, le=43200)
+    timezone: str | None = Field(default=None, min_length=2, max_length=64)
+    enabled: bool | None = None
+    max_retries: int | None = Field(default=None, ge=0, le=10)
+    backoff_seconds: int | None = Field(default=None, ge=1, le=86400)
+
+
+class AuditScheduleOut(BaseModel):
+    id: int
+    name: str
+    target_type: str
+    server_id: int | None
+    server_hostname: str | None = None
+    target_group: str | None
+    cron_expr: str
+    interval_minutes: int
+    timezone: str
+    enabled: bool
+    max_retries: int
+    backoff_seconds: int
+    next_run_at: datetime | None
+    next_run_local: str | None = None
+    last_run_at: datetime | None
+    last_success_at: datetime | None
+    last_status: str
+    last_error: str
+    created_by: str
+    created_at: datetime
+
+
+class BackgroundJobCreate(BaseModel):
+    job_type: Literal["audit_scan", "sla_check", "exception_expiry", "stale_check", "ansible_collect"]
+    server_id: int | None = None
+    target_group: str | None = Field(default=None, max_length=128)
+    run_id: str | None = Field(default=None, max_length=128)
+    max_retries: int = Field(default=3, ge=0, le=10)
+    backoff_seconds: int = Field(default=60, ge=1, le=86400)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class BackgroundJobOut(BaseModel):
+    id: int
+    run_id: str
+    job_type: str
+    schedule_id: int | None
+    server_id: int | None
+    server_hostname: str | None = None
+    target_group: str | None
+    status: str
+    attempt: int
+    max_retries: int
+    backoff_seconds: int
+    scheduled_for: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    result: dict[str, Any] = Field(default_factory=dict)
+    node_statuses: list[dict[str, Any]] = Field(default_factory=list)
+    error_message: str
+    created_by: str
+    created_at: datetime
+
+
+class ServerFreshnessOut(BaseModel):
+    server_id: int
+    hostname: str
+    environment: str
+    is_demo: bool
+    last_success_at: datetime | None
+    hours_since_last_scan: float | None
+    is_stale: bool
+    stale_threshold_hours: int
+    failure_count: int
+    recent_failures: list[dict[str, Any]] = Field(default_factory=list)
+
+
+# --- v1.2: Интеграции и SIEM ---
+
+class IntegrationChannelStatusOut(BaseModel):
+    channel: str
+    enabled: bool
+    configured: bool
+    target_summary: str
+    delivered_count: int = 0
+    failed_count: int = 0
+
+
+class IntegrationDeliveryOut(BaseModel):
+    id: int
+    event_key: str
+    event_type: str
+    channel: str
+    severity: str
+    object_type: str
+    object_id: str
+    external_ref: str | None
+    status: str
+    http_status: int | None
+    error_message: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    attempts: int
+    created_at: datetime
+    delivered_at: datetime | None
+
+
+class IntegrationTestDispatchRequest(BaseModel):
+    event_type: Literal[
+        "critical_finding",
+        "score_drop",
+        "reopened_finding",
+        "sla_overdue",
+        "exception_expiring",
+        "scan_error",
+        "stale_server",
+    ] = "critical_finding"
+    event_key: str | None = Field(default=None, max_length=200)
+    severity: Literal["critical", "high", "medium", "low"] = "critical"
+    hostname: str = Field(default="demo-host.prod", max_length=255)
+    environment: str = Field(default="production", max_length=64)
+    check_id: str = Field(default="SSH-01", max_length=64)
+    case_id: int | None = None
+    summary: str = Field(default="Тестовое событие безопасности", min_length=3, max_length=500)

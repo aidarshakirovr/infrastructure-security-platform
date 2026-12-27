@@ -46,8 +46,7 @@
       "serviceAccountsEnabled": false,
       "redirectUris": [
         "http://127.0.0.1:8000/api/v1/auth/oidc/callback",
-        "http://localhost:8000/api/v1/auth/oidc/callback",
-        "http://127.0.0.1:*/api/v1/auth/oidc/callback"
+        "http://localhost:8000/api/v1/auth/oidc/callback"
       ],
       "webOrigins": [
         "http://127.0.0.1:8000",
@@ -70,6 +69,17 @@
             "access.token.claim": "true",
             "claim.name": "realm_access.roles",
             "jsonType.label": "String"
+          }
+        },
+        {
+          "name": "isp-platform-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "isp-platform",
+            "id.token.claim": "true",
+            "access.token.claim": "true"
           }
         }
       ]

@@ -22,25 +22,56 @@
       <button id="btn-login" class="btn btn-primary" type="button">Войти</button>
       <button id="btn-logout" class="btn btn-secondary hidden" type="button">Выйти</button>
       <button id="btn-token" class="btn btn-secondary" type="button" title="Токен нужен для загрузки отчётов, запуска сканов и управления исключениями">API-токен</button>
+      <button id="btn-theme" class="btn btn-secondary" type="button" title="Переключить светлую и тёмную тему">Светлая тема</button>
       <button id="btn-refresh" class="btn btn-secondary" type="button">Обновить</button>
     </div>
   </header>
 
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="overview">Обзор</button>
-    <button class="tab" data-tab="servers">Серверы и история</button>
-    <button class="tab" data-tab="findings">Нарушения и рекомендации</button>
-    <button class="tab" data-tab="drift">Изменения (Drift)</button>
+    <button class="tab" data-tab="servers">Серверы</button>
+    <button class="tab" data-tab="findings">Нарушения</button>
+    <button class="tab" data-tab="drift">Изменения</button>
     <button class="tab" data-tab="exceptions">Исключения</button>
     <button class="tab" data-tab="catalog">Каталог CIS</button>
-    <button class="tab" data-tab="audit-log" data-perm="audit_log:read">Журнал действий</button>
-    <button class="tab" data-tab="ingest" data-perm="scans:ingest">Загрузка / Скан</button>
+    <button class="tab" data-tab="scheduler" data-perm="schedules:read">Планировщик</button>
+    <button class="tab" data-tab="integrations" data-perm="integrations:read">Интеграции</button>
+    <button class="tab" data-tab="reports" data-perm="exports:read">Отчёты</button>
+    <button class="tab" data-tab="audit-log" data-perm="audit_log:read">Журнал</button>
+    <button class="tab" data-tab="ingest" data-perm="scans:ingest">Загрузка</button>
   </nav>
 
   <main class="container">
     <!-- TAB: OVERVIEW -->
     <section id="tab-overview" class="tab-panel active">
-      <div class="kpi-grid">
+      <div class="overview-toolbar" aria-label="Фильтры панели мониторинга">
+        <div class="toolbar-group">
+          <div class="period-pills" role="group" aria-label="Период тренда">
+            <button type="button" class="period-pill" data-period="7">7 дн.</button>
+            <button type="button" class="period-pill active" data-period="30">30 дн.</button>
+            <button type="button" class="period-pill" data-period="90">90 дн.</button>
+          </div>
+          <select id="ov-env" aria-label="Фильтр по среде">
+            <option value="">Все среды</option>
+            <option value="production">Production</option>
+            <option value="stage">Stage</option>
+            <option value="development">Development</option>
+            <option value="dmz">DMZ</option>
+            <option value="management">Management</option>
+          </select>
+          <select id="ov-source" aria-label="Источник данных">
+            <option value="all">Все данные (рабочие + демо)</option>
+            <option value="real">Только рабочие отчёты</option>
+            <option value="demo">Только демо-данные</option>
+          </select>
+        </div>
+        <div class="toolbar-group">
+          <input id="ov-search" type="search" placeholder="Поиск: сервер или код проверки (SSH-01)..." aria-label="Поиск по серверу или коду проверки" />
+          <button id="ov-reset-filters" type="button" class="btn btn-secondary">Сбросить</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid kpi-grid-v12">
         <div class="kpi-card">
           <div class="kpi-label">Серверов под контролем</div>
           <div class="kpi-value" id="kpi-servers">—</div>
@@ -71,6 +102,43 @@
           <div class="kpi-label">Просроченных исключений</div>
           <div class="kpi-value" id="kpi-expired-exc">—</div>
           <div class="kpi-sub" id="kpi-active-exc-sub">Действующих исключений: —</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Среднее время устранения (MTTR)</div>
+          <div class="kpi-value" id="kpi-mttr">Нет данных</div>
+          <div class="kpi-sub" id="kpi-mttr-sample">Закрытых задач в выборке: 0</div>
+          <div class="mttr-explain" id="kpi-mttr-explain"></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Свежесть данных и сканы</div>
+          <div class="kpi-value" id="kpi-stale-servers">—</div>
+          <div class="kpi-sub" id="kpi-source-split">Рабочих: — · Демо: —</div>
+        </div>
+      </div>
+
+      <div id="env-breakdown" class="env-grid"></div>
+
+      <div class="grid-2 mb-12">
+        <div class="card">
+          <div class="card-head">
+            <h2>Динамика соответствия</h2>
+            <span class="muted" id="trend-period-label">За 30 дней</span>
+          </div>
+          <div id="trend-chart" class="trend-chart"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Проблемные серверы</h2>
+            <span class="muted">Наиболее высокий риск</span>
+          </div>
+          <div class="table-wrap">
+            <table class="table compact">
+              <thead>
+                <tr><th>Сервер</th><th>Среда</th><th>Оценка</th><th>Critical</th><th>Просрочки</th><th></th></tr>
+              </thead>
+              <tbody id="problem-servers-body"></tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -134,6 +202,7 @@
               <tr>
                 <th>Сервер</th>
                 <th>Среда / Роль</th>
+                <th>Ответственный</th>
                 <th>Соответствие</th>
                 <th>Динамика</th>
                 <th>Critical</th>
@@ -449,6 +518,300 @@
         </div>
       </div>
     </section>
+
+    <!-- TAB: SCHEDULER -->
+    <section id="tab-scheduler" class="tab-panel">
+      <div class="grid-2-wide">
+        <div class="card">
+          <div class="card-head">
+            <h2>Расписания проверок</h2>
+            <div>
+              <button id="btn-worker-tick" class="btn btn-secondary btn-xs" type="button" data-perm="schedules:manage">Запустить тик воркера</button>
+              <button id="btn-reload-scheduler" class="btn btn-secondary btn-xs" type="button">Обновить</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table compact">
+              <thead>
+                <tr>
+                  <th>Название</th>
+                  <th>Цель</th>
+                  <th>Периодичность</th>
+                  <th>Часовой пояс</th>
+                  <th>Следующий запуск</th>
+                  <th>Статус</th>
+                  <th>Действие</th>
+                </tr>
+              </thead>
+              <tbody id="schedules-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" data-perm="schedules:manage">
+          <div class="card-head">
+            <h2>Новое расписание</h2>
+          </div>
+          <form id="form-schedule" class="form">
+            <label>
+              Название расписания
+              <input id="sched-name" type="text" required placeholder="Ежедневный аудит production" />
+            </label>
+            <div class="form-row">
+              <label>
+                Тип цели
+                <select id="sched-target-type">
+                  <option value="group">Группа / среда</option>
+                  <option value="server">Отдельный сервер</option>
+                </select>
+              </label>
+              <label>
+                Группа / среда
+                <input id="sched-group" type="text" placeholder="production" value="production" />
+              </label>
+            </div>
+            <label>
+              Сервер (если выбран «Отдельный сервер»)
+              <select id="sched-server"><option value="">— не выбран —</option></select>
+            </label>
+            <div class="form-row">
+              <label>
+                Интервал (мин)
+                <input id="sched-interval" type="number" min="5" value="1440" />
+              </label>
+              <label>
+                Cron (опционально)
+                <input id="sched-cron" type="text" placeholder="0 3 * * *" />
+              </label>
+            </div>
+            <div class="form-row">
+              <label>
+                Часовой пояс
+                <input id="sched-tz" type="text" value="Europe/Moscow" />
+              </label>
+              <label>
+                Макс. повторов
+                <input id="sched-retries" type="number" min="0" max="10" value="3" />
+              </label>
+            </div>
+            <button class="btn btn-primary" type="submit">Создать расписание</button>
+            <div id="sched-msg" class="form-msg"></div>
+          </form>
+        </div>
+      </div>
+
+      <div class="grid-2 mt-16">
+        <div class="card">
+          <div class="card-head">
+            <h2>Давность данных по серверам</h2>
+            <span class="muted" id="freshness-summary"></span>
+          </div>
+          <div class="table-wrap">
+            <table class="table compact">
+              <thead>
+                <tr>
+                  <th>Сервер</th>
+                  <th>Среда</th>
+                  <th>Последний успешный скан</th>
+                  <th>Возраст</th>
+                  <th>Сбоев</th>
+                  <th>Состояние</th>
+                </tr>
+              </thead>
+              <tbody id="freshness-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Очередь фоновых задач</h2>
+            <div class="filters inline">
+              <select id="jobs-status-filter" aria-label="Статус задач">
+                <option value="">Все статусы</option>
+                <option value="pending">Ожидает</option>
+                <option value="running">Выполняется</option>
+                <option value="retry_scheduled">Повтор</option>
+                <option value="completed">Завершена</option>
+                <option value="failed">Ошибка</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table compact">
+              <thead>
+                <tr>
+                  <th>Run ID</th>
+                  <th>Тип</th>
+                  <th>Сервер</th>
+                  <th>Статус</th>
+                  <th>Попытки</th>
+                  <th>След. попытка</th>
+                  <th>Результат / ошибка</th>
+                </tr>
+              </thead>
+              <tbody id="jobs-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: INTEGRATIONS -->
+    <section id="tab-integrations" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Каналы уведомлений и мониторинг</h2>
+          <a class="btn btn-secondary btn-xs" href="/metrics" target="_blank" rel="noopener">Prometheus /metrics</a>
+        </div>
+        <div id="channels-grid" class="channel-grid"></div>
+        <div id="siem-schema-box" class="notice"></div>
+      </div>
+
+      <div class="grid-2-wide mt-16">
+        <div class="card">
+          <div class="card-head">
+            <h2>Журнал доставок</h2>
+            <div class="filters inline">
+              <select id="deliv-channel-filter" aria-label="Канал">
+                <option value="">Все каналы</option>
+                <option value="telegram">Telegram</option>
+                <option value="email">Email</option>
+                <option value="webhook">Webhook</option>
+                <option value="jira">Jira</option>
+                <option value="siem">SIEM</option>
+              </select>
+              <select id="deliv-status-filter" aria-label="Статус доставки">
+                <option value="">Все статусы</option>
+                <option value="delivered">Доставлено</option>
+                <option value="failed">Ошибка</option>
+                <option value="skipped">Пропущено</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table compact">
+              <thead>
+                <tr>
+                  <th>Время</th>
+                  <th>Канал</th>
+                  <th>Событие</th>
+                  <th>Критичность</th>
+                  <th>Статус</th>
+                  <th>Внешняя ссылка / ошибка</th>
+                </tr>
+              </thead>
+              <tbody id="deliveries-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" data-perm="integrations:manage">
+          <div class="card-head">
+            <h2>Тестовая отправка события</h2>
+          </div>
+          <form id="form-test-dispatch" class="form">
+            <div class="form-row">
+              <label>
+                Тип события
+                <select id="disp-event-type">
+                  <option value="critical_finding">critical_finding</option>
+                  <option value="score_drop">score_drop</option>
+                  <option value="finding_reopened">finding_reopened</option>
+                  <option value="sla_overdue">sla_overdue</option>
+                  <option value="exception_expiring">exception_expiring</option>
+                  <option value="scan_failure">scan_failure</option>
+                  <option value="stale_server">stale_server</option>
+                </select>
+              </label>
+              <label>
+                Критичность
+                <select id="disp-severity">
+                  <option value="critical">critical</option>
+                  <option value="high">high</option>
+                  <option value="medium">medium</option>
+                  <option value="low">low</option>
+                </select>
+              </label>
+            </div>
+            <label>
+              Сервер
+              <input id="disp-hostname" type="text" value="legacy-report-01.prod" />
+            </label>
+            <label>
+              Описание события
+              <input id="disp-summary" type="text" required value="Тестовое уведомление о критическом нарушении" />
+            </label>
+            <button class="btn btn-primary" type="submit">Отправить в активные каналы</button>
+            <div id="disp-msg" class="form-msg"></div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: REPORTS -->
+    <section id="tab-reports" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Экспорт отчётов (PDF, CSV, JSON)</h2>
+          <span class="muted">Применяются права пользователя и выбранные фильтры</span>
+        </div>
+        <div class="filters">
+          <select id="rep-period" aria-label="Период отчёта">
+            <option value="7">За 7 дней</option>
+            <option value="30" selected>За 30 дней</option>
+            <option value="90">За 90 дней</option>
+          </select>
+          <select id="rep-env" aria-label="Среда отчёта">
+            <option value="">Все среды</option>
+            <option value="production">Production</option>
+            <option value="stage">Stage</option>
+            <option value="development">Development</option>
+            <option value="dmz">DMZ</option>
+            <option value="management">Management</option>
+          </select>
+          <select id="rep-server" aria-label="Сервер отчёта">
+            <option value="">Все доступные серверы</option>
+          </select>
+          <select id="rep-severity" aria-label="Критичность для технического отчёта">
+            <option value="">Любая критичность (тех. отчёт)</option>
+            <option value="critical">Critical</option>
+            <option value="high">High</option>
+            <option value="medium">Medium</option>
+            <option value="low">Low</option>
+          </select>
+          <select id="rep-source" aria-label="Источник данных отчёта">
+            <option value="all">Все данные (рабочие + демо)</option>
+            <option value="real">Только рабочие отчёты</option>
+            <option value="demo">Только демо-данные</option>
+          </select>
+        </div>
+        <div id="rep-msg" class="form-msg"></div>
+
+        <div class="report-cards">
+          <div class="report-card">
+            <h3>Управленческий отчёт (Executive)</h3>
+            <p class="muted">Общая оценка защищённости, ключевые риски, критические отклонения, динамика устранения, выполнение SLA, согласованные исключения с датами окончания и приоритетные рекомендации.</p>
+            <div class="report-actions">
+              <button type="button" class="btn btn-primary" data-export-kind="executive" data-export-fmt="pdf">Скачать PDF</button>
+              <button type="button" class="btn btn-secondary" data-export-kind="executive" data-export-fmt="csv">Скачать CSV</button>
+              <button type="button" class="btn btn-secondary" data-export-kind="executive" data-export-fmt="json">Скачать JSON</button>
+            </div>
+          </div>
+
+          <div class="report-card">
+            <h3>Технический отчёт (Technical)</h3>
+            <p class="muted">Сервер, код проверки, категория, критичность, дата обнаружения, ответственный, фактическое и ожидаемое состояние, рекомендация по исправлению, ссылка на CIS/MITRE и способ повторной проверки.</p>
+            <div class="report-actions">
+              <button type="button" class="btn btn-primary" data-export-kind="technical" data-export-fmt="pdf">Скачать PDF</button>
+              <button type="button" class="btn btn-secondary" data-export-kind="technical" data-export-fmt="csv">Скачать CSV</button>
+              <button type="button" class="btn btn-secondary" data-export-kind="technical" data-export-fmt="json">Скачать JSON</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- TAB: AUDIT LOG -->
     <section id="tab-audit-log" class="tab-panel">
       <div class="card">
@@ -559,7 +922,7 @@
   </div>
 
   <footer class="footer">
-    Infrastructure Security Platform v1.1 · Поверх <code>linux-audit</code> · Данные рассчитываются из БД в реальном времени
+    Infrastructure Security Platform v1.2 · Поверх <code>linux-audit</code> · Данные рассчитываются из БД в реальном времени
   </footer>
 
   <script src="/static/app.js"></script>

@@ -157,6 +157,8 @@ class Scan(Base):
     privileged: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     notes_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     is_demo: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    run_id: Mapped[str | None] = mapped_column(String(128), unique=True, index=True, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     server: Mapped[Server] = relationship("Server", back_populates="scans")
     findings: Mapped[list[Finding]] = relationship(
@@ -215,6 +217,8 @@ class FindingCase(Base):
     assignee: Mapped[str | None] = mapped_column(String(128), nullable=True)
     decision_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
     decision_author: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    external_ticket_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    external_ticket_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -355,3 +359,80 @@ class ExceptionHistory(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
 
     exception: Mapped[PolicyException] = relationship("PolicyException", back_populates="history")
+
+
+class AuditSchedule(Base):
+    __tablename__ = "audit_schedules"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    target_type: Mapped[str] = mapped_column(String(32), default="server", index=True, nullable=False)
+    server_id: Mapped[int | None] = mapped_column(
+        ForeignKey("servers.id", ondelete="CASCADE"), index=True, nullable=True
+    )
+    target_group: Mapped[str | None] = mapped_column(String(128), index=True, nullable=True)
+    cron_expr: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    interval_minutes: Mapped[int] = mapped_column(Integer, default=1440, nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), default="Europe/Moscow", nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    max_retries: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    backoff_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_status: Mapped[str] = mapped_column(String(32), default="never", nullable=False)
+    last_error: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_by: Mapped[str] = mapped_column(String(160), default="system", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class BackgroundJob(Base):
+    __tablename__ = "background_jobs"
+    __table_args__ = (Index("ix_jobs_status_scheduled", "status", "scheduled_for"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    job_type: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    schedule_id: Mapped[int | None] = mapped_column(
+        ForeignKey("audit_schedules.id", ondelete="SET NULL"), nullable=True
+    )
+    server_id: Mapped[int | None] = mapped_column(
+        ForeignKey("servers.id", ondelete="SET NULL"), nullable=True
+    )
+    target_group: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True, nullable=False)
+    attempt: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_retries: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    backoff_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    scheduled_for: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    result_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    node_statuses_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    error_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_by: Mapped[str] = mapped_column(String(160), default="system", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class IntegrationDelivery(Base):
+    __tablename__ = "integration_deliveries"
+    __table_args__ = (UniqueConstraint("channel", "event_key", name="uq_delivery_channel_event"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_key: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    channel: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), default="medium", nullable=False)
+    object_type: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    object_id: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    external_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="delivered", index=True, nullable=False)
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

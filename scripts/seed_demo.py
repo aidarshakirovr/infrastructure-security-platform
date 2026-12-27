@@ -2,7 +2,7 @@
 """ОПЦИОНАЛЬНОЕ заполнение БД демонстрационными данными (DEMO DATA).
 
 Скрипт запускает реальный движок linux_audit на встроенных фикстурах hardened и vulnerable,
-формирует историю сканов для 15 типовых серверов банковской инфраструктуры (30 сканов, 138 проверок),
+формирует историю сканов для 15 типовых серверов банковской инфраструктуры (30 сканов — по 2 на сервер, 138 проверок),
 создаёт демонстрационные учётные записи RBAC, сервисные учётки, жизненный цикл нарушений и SLA,
 заявки на согласование исключений и события журнала действий.
 
@@ -39,6 +39,7 @@ from isp_platform.auth import (
     _principal_from_user,
     generate_service_token,
     hash_password,
+    is_production,
 )
 from isp_platform.database import SessionLocal, init_db
 from isp_platform.models import (
@@ -69,7 +70,7 @@ DEMO_FLEET = [
     ("k8s-worker-02.prod", "production", "k8s-node", "Ubuntu 22.04 LTS", "10.20.4.12", 2, 2),
     ("k8s-worker-03.prod", "production", "k8s-node", "Ubuntu 22.04 LTS", "10.20.4.13", 3, 3),
     ("kafka-broker-01.prod", "production", "messaging", "Ubuntu 22.04 LTS", "10.20.5.11", 2, 2),
-    ("kafka-broker-02.prod", "production", "messaging", "Ubuntu 22.04 LTS", "10.20.5.12", 3, 2),
+    ("dev-sandbox-01.dev", "development", "app-dev", "Ubuntu 24.04 LTS", "10.20.7.15", 3, 2),
     ("bastion-01.mgmt", "management", "bastion", "Ubuntu 24.04 LTS", "10.20.9.5", 0, 2),
     ("ci-runner-01.stage", "staging", "ci-runner", "Ubuntu 22.04 LTS", "10.20.8.14", 6, 3),
     ("app-scoring-01.stage", "staging", "ml-scoring", "Ubuntu 22.04 LTS", "10.20.8.21", 5, 3),
@@ -107,6 +108,8 @@ def _make_variant(
 
 
 def seed() -> None:
+    if is_production():
+        raise RuntimeError("Загрузка демо-данных запрещена в production (APP_ENV=production)")
     init_db()
     with tempfile.TemporaryDirectory() as tmp:
         hard_root = Path(tmp) / "hardened"
@@ -134,24 +137,39 @@ def seed() -> None:
             return
 
         for idx, (hostname, env, role, os_name, ip, target_fails, remediated_n) in enumerate(DEMO_FLEET):
-            offset = (idx * 3) % max(1, len(non_crit_fails) - 12)
-            curr_fail_ids = set(non_crit_fails[offset : offset + target_fails])
+            offset = (idx * 3) % max(1, len(non_crit_fails) - 16)
+            recent_non_crit = set(non_crit_fails[offset : offset + target_fails])
+            carried_fails: set[str] = set()
 
             if hostname == "legacy-report-01.prod" and len(crit_fails) >= 2:
-                curr_fail_ids.update(crit_fails[:2])
+                carried_fails.update(crit_fails[:2])
+                if recent_non_crit:
+                    carried_fails.add(next(iter(recent_non_crit)))
             elif hostname == "ci-runner-01.stage" and len(crit_fails) >= 3:
-                curr_fail_ids.add(crit_fails[2])
+                carried_fails.add(crit_fails[2])
             elif hostname == "app-scoring-01.stage" and len(crit_fails) >= 4:
-                curr_fail_ids.add(crit_fails[3])
+                carried_fails.add(crit_fails[3])
             elif hostname == "api-gw-01.dmz" and len(crit_fails) >= 5:
-                curr_fail_ids.add(crit_fails[4])
+                carried_fails.add(crit_fails[4])
 
+            curr_fail_ids = recent_non_crit | carried_fails
+            # Предыдущий скан (как в v1.0): текущие нарушения плюс remediated_n дополнительных,
+            # которые затем были устранены.
             extra_fixed = set(non_crit_fails[offset + target_fails : offset + target_fails + remediated_n])
             prev_fail_ids = curr_fail_ids | extra_fixed
 
+            # Для одного сервера имитируем ровно один регресс (конфигурационный дрейф).
             if hostname == "k8s-worker-03.prod" and curr_fail_ids:
-                regressed_id = next(iter(curr_fail_ids))
-                prev_fail_ids.discard(regressed_id)
+                prev_fail_ids.discard(sorted(curr_fail_ids)[0])
+
+            # 2 среза на сервер (30 сканов всего). Предыдущие сканы разнесены по дням (2–6 дней назад),
+            # чтобы график динамики содержал несколько точек; давность достаточна для просрочки
+            # критических задач SLA (24 ч), но не раздувает число просрочек.
+            prev_days = 2 + (idx % 5)
+            scan_plan = [
+                (now - timedelta(days=prev_days, hours=idx % 6), prev_fail_ids),
+                (now - timedelta(hours=idx + 1), curr_fail_ids),
+            ]
 
             meta = ServerMetadata(
                 hostname=hostname,
@@ -162,21 +180,19 @@ def seed() -> None:
                 tags=f"{env},{role}",
             )
 
-            t_prev = now - timedelta(days=7, hours=idx)
-            r_prev = _make_variant(
-                hard_report, vuln_map, hostname, prev_fail_ids, t_prev.strftime("%Y-%m-%d %H:%M:%S UTC")
-            )
-            ingest_report(db, r_prev, server_meta=meta, scanned_at=t_prev, is_demo=True, actor_id="demo-seed")
-
-            t_curr = now - timedelta(hours=idx + 1)
-            r_curr = _make_variant(
-                hard_report, vuln_map, hostname, curr_fail_ids, t_curr.strftime("%Y-%m-%d %H:%M:%S UTC")
-            )
-            ingest_report(db, r_curr, server_meta=meta, scanned_at=t_curr, is_demo=True, actor_id="demo-seed")
+            for ts, fail_set in scan_plan:
+                rep = _make_variant(
+                    hard_report, vuln_map, hostname, fail_set, ts.strftime("%Y-%m-%d %H:%M:%S UTC")
+                )
+                ingest_report(db, rep, server_meta=meta, scanned_at=ts, is_demo=True, actor_id="demo-seed")
 
         # Демонстрационные пользователи RBAC (5 ролей)
-        demo_pw = os.environ.get("ISP_DEMO_USER_PASS", "demo-local-only")
-        pw_hash = hash_password(demo_pw)
+        demo_pw = os.environ.get("ISP_DEMO_USER_PASS", "").strip()
+        if demo_pw.startswith("CHANGE_ME"):
+            demo_pw = ""
+        pw_hash = hash_password(demo_pw) if demo_pw else None
+        if pw_hash is None:
+            print("Примечание: ISP_DEMO_USER_PASS не задан — демо-пользователи созданы без пароля для локального входа.")
         demo_users = [
             User(username="admin", email="admin@demo.local", display_name="Администратор ИБ", role=ROLE_ADMINISTRATOR, password_hash=pw_hash),
             User(username="analyst", email="analyst@demo.local", display_name="Е. Волкова (Security Analyst)", role=ROLE_SECURITY_ANALYST, password_hash=pw_hash),
