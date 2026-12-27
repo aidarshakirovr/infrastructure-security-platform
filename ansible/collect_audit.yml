@@ -1,0 +1,64 @@
+---
+# Сбор отчётов linux-audit с парка Linux-серверов и загрузка в Infrastructure Security Platform.
+# Пример запуска:
+#   ansible-playbook -i ansible/inventory.example.ini ansible/collect_audit.yml -e "isp_api_url=http://127.0.0.1:8000"
+# Токен записи берётся из переменной isp_api_token (например, из Ansible Vault или переменной окружения ISP_API_TOKEN).
+
+- name: Collect Linux security audit and upload to ISP
+  hosts: linux_servers
+  gather_facts: true
+  become: true
+  vars:
+    isp_api_url: "http://127.0.0.1:8000"
+    isp_api_token: "{{ lookup('ansible.builtin.env', 'ISP_API_TOKEN') }}"
+    remote_work_dir: "/tmp/linux-audit-collect"
+    server_environment: "{{ server_env | default('production') }}"
+    server_role: "{{ role_name | default('linux-server') }}"
+
+  tasks:
+    - name: Create temporary working directory on target host
+      ansible.builtin.file:
+        path: "{{ remote_work_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Copy read-only linux-audit package to target host
+      ansible.builtin.copy:
+        src: "../linux_audit"
+        dest: "{{ remote_work_dir }}/"
+        mode: "0700"
+
+    - name: Run linux-audit in read-only mode (JSON report)
+      ansible.builtin.command:
+        cmd: "python3 -m linux_audit scan --json {{ remote_work_dir }}/report.json --fail-on never"
+        chdir: "{{ remote_work_dir }}"
+      changed_when: false
+
+    - name: Read generated JSON report
+      ansible.builtin.slurp:
+        src: "{{ remote_work_dir }}/report.json"
+      register: audit_report_raw
+
+    - name: Upload report to Infrastructure Security Platform API
+      delegate_to: localhost
+      become: false
+      ansible.builtin.uri:
+        url: "{{ isp_api_url }}/api/v1/scans/ingest"
+        method: POST
+        body_format: json
+        status_code: 201
+        headers:
+          X-API-Token: "{{ isp_api_token }}"
+        body:
+          report: "{{ audit_report_raw.content | b64decode | from_json }}"
+          server:
+            hostname: "{{ inventory_hostname }}"
+            environment: "{{ server_environment }}"
+            role: "{{ server_role }}"
+            os_name: "{{ ansible_distribution | default('Linux') }} {{ ansible_distribution_version | default('') }}"
+            ip_address: "{{ ansible_default_ipv4.address | default(omit) }}"
+
+    - name: Clean up temporary files on target host
+      ansible.builtin.file:
+        path: "{{ remote_work_dir }}"
+        state: absent

@@ -1,0 +1,192 @@
+"""Агрегация реальных данных для веб-панели и аналитики."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, selectinload
+
+from linux_audit.checks.registry import load_checks
+from linux_audit.models import Status
+
+from isp_platform.models import DriftEvent, Finding, PolicyException, Scan, Server
+from isp_platform.schemas import DashboardStatsOut, ServerSummaryOut
+from isp_platform.services.audit_service import (
+    compute_effective_score_for_findings,
+    serialize_drift,
+)
+from isp_platform.services.exception_service import (
+    compute_effective_state,
+    ensure_utc,
+    find_waiver,
+    get_active_exception_lookup,
+)
+
+
+def _latest_scans_by_server(db: Session) -> dict[int, Scan]:
+    """Возвращает последний скан (с предзагруженными findings) для каждого сервера."""
+    all_scans = db.scalars(
+        select(Scan)
+        .options(selectinload(Scan.findings))
+        .order_by(Scan.scanned_at.desc(), Scan.id.desc())
+    ).all()
+    latest: dict[int, Scan] = {}
+    for sc in all_scans:
+        if sc.server_id not in latest:
+            latest[sc.server_id] = sc
+    return latest
+
+
+def get_server_summaries(db: Session) -> list[ServerSummaryOut]:
+    servers = db.scalars(select(Server).order_by(Server.hostname.asc())).all()
+    if not servers:
+        return []
+
+    waiver_lookup = get_active_exception_lookup(db)
+    all_scans = db.scalars(
+        select(Scan)
+        .options(selectinload(Scan.findings))
+        .order_by(Scan.scanned_at.desc(), Scan.id.desc())
+    ).all()
+
+    scans_by_server: dict[int, list[Scan]] = defaultdict(list)
+    for sc in all_scans:
+        scans_by_server[sc.server_id].append(sc)
+
+    out: list[ServerSummaryOut] = []
+    for srv in servers:
+        s_scans = scans_by_server.get(srv.id, [])
+        latest = s_scans[0] if s_scans else None
+        prev = s_scans[1] if len(s_scans) > 1 else None
+
+        eff_score = None
+        waived_count = 0
+        sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+        score_delta = None
+
+        if latest is not None:
+            eff_score, waived_count = compute_effective_score_for_findings(latest.findings, waiver_lookup)
+            for f in latest.findings:
+                if f.status in (Status.FAIL.value, Status.WARN.value):
+                    if find_waiver(waiver_lookup, f.server_id, f.check_id) is None:
+                        if f.severity in sev_counts:
+                            sev_counts[f.severity] += 1
+            if prev is not None:
+                prev_eff, _ = compute_effective_score_for_findings(prev.findings, waiver_lookup)
+                score_delta = eff_score - prev_eff
+
+        out.append(
+            ServerSummaryOut(
+                id=srv.id,
+                hostname=srv.hostname,
+                environment=srv.environment,
+                role=srv.role,
+                os_name=srv.os_name,
+                ip_address=srv.ip_address,
+                tags=srv.tags,
+                scans_count=len(s_scans),
+                latest_scan_id=latest.id if latest else None,
+                latest_scanned_at=ensure_utc(latest.scanned_at) if latest else None,
+                raw_score=latest.raw_score if latest else None,
+                effective_score=eff_score,
+                critical_open=sev_counts["critical"],
+                high_open=sev_counts["high"],
+                medium_open=sev_counts["medium"],
+                low_open=sev_counts["low"],
+                waived_count=waived_count,
+                score_delta=score_delta,
+            )
+        )
+    return out
+
+
+def get_dashboard_stats(db: Session) -> DashboardStatsOut:
+    now = datetime.now(timezone.utc)
+    checks_count = len(load_checks())
+    servers = db.scalars(select(Server)).all()
+    server_map = {s.id: s.hostname for s in servers}
+    total_scans = db.scalar(select(func.count(Scan.id))) or 0
+    has_demo_data = bool(db.scalar(select(func.count(Scan.id)).where(Scan.is_demo.is_(True))) or 0)
+
+    waiver_lookup = get_active_exception_lookup(db, now)
+    latest_by_server = _latest_scans_by_server(db)
+
+    scores: list[int] = []
+    open_by_sev = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    critical_fail_count = 0
+
+    cat_pass: Counter[str] = Counter()
+    cat_total: Counter[str] = Counter()
+    failing_counter: Counter[tuple[str, str, str, str]] = Counter()
+
+    for srv_id, scan in latest_by_server.items():
+        eff_score, _waived = compute_effective_score_for_findings(scan.findings, waiver_lookup)
+        scores.append(eff_score)
+        for f in scan.findings:
+            if f.status == Status.SKIP.value:
+                continue
+            waived = f.status in (Status.FAIL.value, Status.WARN.value) and (
+                find_waiver(waiver_lookup, srv_id, f.check_id) is not None
+            )
+            cat_total[f.category] += 1
+            if f.status == Status.PASS.value or waived:
+                cat_pass[f.category] += 1
+            else:
+                if f.severity in open_by_sev:
+                    open_by_sev[f.severity] += 1
+                if f.status == Status.FAIL.value and f.severity == "critical":
+                    critical_fail_count += 1
+                if f.status == Status.FAIL.value:
+                    failing_counter[(f.check_id, f.title, f.severity, f.cis)] += 1
+
+    compliance_pct = int(round(sum(scores) / len(scores))) if scores else 0
+
+    remediated_findings = (
+        db.scalar(select(func.count(DriftEvent.id)).where(DriftEvent.change_type == "improved")) or 0
+    )
+
+    all_exceptions = db.scalars(select(PolicyException)).all()
+    expired_exceptions = 0
+    active_exceptions = 0
+    for exc in all_exceptions:
+        st = compute_effective_state(exc, now)
+        if st == "expired":
+            expired_exceptions += 1
+        elif st == "active":
+            active_exceptions += 1
+
+    category_compliance = []
+    for cat in sorted(cat_total.keys()):
+        tot = cat_total[cat]
+        passed = cat_pass[cat]
+        pct = int(round(100.0 * passed / tot)) if tot else 0
+        category_compliance.append({"category": cat, "passed": passed, "total": tot, "compliance_pct": pct})
+    category_compliance.sort(key=lambda x: (x["compliance_pct"], x["category"]))
+
+    recent_drift_rows = db.scalars(
+        select(DriftEvent).order_by(DriftEvent.detected_at.desc(), DriftEvent.id.desc()).limit(15)
+    ).all()
+    recent_drift = [serialize_drift(d, server_map) for d in recent_drift_rows]
+
+    top_failing_checks = [
+        {"check_id": cid, "title": title, "severity": sev, "cis": cis, "affected_servers": cnt}
+        for (cid, title, sev, cis), cnt in failing_counter.most_common(10)
+    ]
+
+    return DashboardStatsOut(
+        servers_count=len(servers),
+        checks_count=checks_count,
+        compliance_pct=compliance_pct,
+        critical_findings=critical_fail_count,
+        remediated_findings=int(remediated_findings),
+        expired_exceptions=expired_exceptions,
+        active_exceptions=active_exceptions,
+        total_scans=int(total_scans),
+        open_findings_by_severity=open_by_sev,
+        category_compliance=category_compliance,
+        recent_drift=recent_drift,
+        top_failing_checks=top_failing_checks,
+        has_demo_data=has_demo_data,
+    )

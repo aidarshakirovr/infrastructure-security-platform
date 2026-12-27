@@ -1,0 +1,48 @@
+# Пример для GitHub Actions или другого CI.
+# Этот файл специально лежит в docs/, а не в .github/workflows:
+# его нужно скопировать в свой репозиторий вручную.
+# Не вносит изменений в проверяемый хост.
+
+name: linux-audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 5 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Run tests
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install pytest
+          PYTHONPATH=. .venv/bin/pytest -q
+      - name: Audit the runner (read-only)
+        run: |
+          PYTHONPATH=. python3 -m linux_audit scan \
+            --json audit.json \
+            --html audit.html \
+            --fix-script audit-fix.sh \
+            --fail-on high
+        # ненулевой код, если есть FAIL уровня high или critical
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: linux-audit-report
+          path: |
+            audit.json
+            audit.html
+            audit-fix.sh

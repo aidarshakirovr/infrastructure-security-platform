@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Infrastructure Security Platform — Панель контроля защищённости</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="logo-mark" aria-hidden="true">ISP</div>
+      <div>
+        <h1>Infrastructure Security Platform</h1>
+        <p class="subtitle">Контроль защищённости Linux-инфраструктуры на базе <code>linux-audit</code></p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="demo-badge" class="badge badge-demo hidden" title="В базе присутствуют демонстрационные данные">DEMO-ДАННЫЕ</span>
+      <span id="api-status" class="badge badge-ok">API онлайн</span>
+      <button id="btn-token" class="btn btn-secondary" type="button" title="Токен нужен для загрузки отчётов, запуска сканов и управления исключениями">API-токен</button>
+      <button id="btn-refresh" class="btn btn-secondary" type="button">Обновить</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="overview">Обзор</button>
+    <button class="tab" data-tab="servers">Серверы и история</button>
+    <button class="tab" data-tab="findings">Нарушения и рекомендации</button>
+    <button class="tab" data-tab="drift">Изменения (Drift)</button>
+    <button class="tab" data-tab="exceptions">Исключения</button>
+    <button class="tab" data-tab="catalog">Каталог CIS</button>
+    <button class="tab" data-tab="ingest">Загрузка / Скан</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB: OVERVIEW -->
+    <section id="tab-overview" class="tab-panel active">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Серверов под контролем</div>
+          <div class="kpi-value" id="kpi-servers">—</div>
+          <div class="kpi-sub" id="kpi-scans-sub">Сканов в истории: —</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Проверок безопасности</div>
+          <div class="kpi-value" id="kpi-checks">—</div>
+          <div class="kpi-sub">На основе CIS Benchmarks &amp; MITRE</div>
+        </div>
+        <div class="kpi-card kpi-accent">
+          <div class="kpi-label">Соответствие политикам</div>
+          <div class="kpi-value" id="kpi-compliance">—%</div>
+          <div class="progress-track"><div id="kpi-compliance-bar" class="progress-fill" style="width: 0%"></div></div>
+        </div>
+        <div class="kpi-card kpi-danger">
+          <div class="kpi-label">Критических отклонений</div>
+          <div class="kpi-value" id="kpi-critical">—</div>
+          <div class="kpi-sub">Открытых CRITICAL без исключений</div>
+        </div>
+        <div class="kpi-card kpi-success">
+          <div class="kpi-label">Устранено нарушений</div>
+          <div class="kpi-value" id="kpi-remediated">—</div>
+          <div class="kpi-sub">Подтверждено по истории сканов</div>
+        </div>
+        <div class="kpi-card kpi-warn">
+          <div class="kpi-label">Просроченных исключений</div>
+          <div class="kpi-value" id="kpi-expired-exc">—</div>
+          <div class="kpi-sub" id="kpi-active-exc-sub">Действующих исключений: —</div>
+        </div>
+      </div>
+
+      <div id="empty-state" class="card empty-state hidden">
+        <h3>В базе пока нет результатов аудита</h3>
+        <p>Загрузите JSON-отчёт <code>linux-audit</code> во вкладке «Загрузка / Скан» или заполните базу демонстрационными данными командой <code>python3 scripts/seed_demo.py</code>.</p>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>Нарушения по критичности</h2>
+            <span class="muted">Открытые отклонения (последние сканы)</span>
+          </div>
+          <div id="severity-bars" class="bar-list"></div>
+
+          <div class="card-head mt-20">
+            <h2>Топ частых нарушений</h2>
+            <span class="muted">По числу затронутых серверов</span>
+          </div>
+          <div class="table-wrap">
+            <table class="table compact">
+              <thead>
+                <tr><th>ID</th><th>Проверка</th><th>Критичность</th><th>Серверов</th></tr>
+              </thead>
+              <tbody id="top-failing-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Последние изменения конфигураций (Drift)</h2>
+            <button class="btn-link" data-jump="drift">Все изменения →</button>
+          </div>
+          <div class="table-wrap">
+            <table class="table compact">
+              <thead>
+                <tr><th>Сервер</th><th>Проверка</th><th>Изменение</th><th>Дата</th></tr>
+              </thead>
+              <tbody id="recent-drift-body"></tbody>
+            </table>
+          </div>
+
+          <div class="card-head mt-20">
+            <h2>Соответствие по категориям проверок</h2>
+            <span class="muted">От наиболее уязвимых</span>
+          </div>
+          <div id="category-bars" class="bar-list compact-bars"></div>
+        </div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="card-head">
+          <h2>Состояние серверов</h2>
+          <button class="btn-link" data-jump="servers">История и детали →</button>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Сервер</th>
+                <th>Среда / Роль</th>
+                <th>Соответствие</th>
+                <th>Динамика</th>
+                <th>Critical</th>
+                <th>High</th>
+                <th>Medium / Low</th>
+                <th>Исключения</th>
+                <th>Последний скан</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="overview-servers-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: SERVERS & HISTORY -->
+    <section id="tab-servers" class="tab-panel">
+      <div class="grid-2-wide">
+        <div class="card">
+          <div class="card-head">
+            <h2>Серверы под контролем</h2>
+            <span class="muted" id="servers-count-label"></span>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>Сервер</th><th>Среда</th><th>Соответствие</th><th>Открыто</th><th>Сканов</th></tr>
+              </thead>
+              <tbody id="servers-list-body"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2 id="history-title">История проверок</h2>
+            <span class="muted" id="history-subtitle">Выберите сервер слева</span>
+          </div>
+          <div id="history-content" class="history-content">
+            <p class="muted">Нажмите на любой сервер в таблице, чтобы увидеть историю сканов, динамику соответствия и изменения конфигураций.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: FINDINGS & REMEDIATION -->
+    <section id="tab-findings" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Нарушения и рекомендации по устранению</h2>
+          <span class="muted" id="findings-count-label"></span>
+        </div>
+        <div class="filters">
+          <select id="filter-server"><option value="">Все серверы</option></select>
+          <select id="filter-severity">
+            <option value="">Любая критичность</option>
+            <option value="critical">Critical</option>
+            <option value="high">High</option>
+            <option value="medium">Medium</option>
+            <option value="low">Low</option>
+          </select>
+          <select id="filter-status">
+            <option value="open">Только открытые (FAIL / WARN)</option>
+            <option value="FAIL">Только FAIL</option>
+            <option value="WARN">Только WARN</option>
+            <option value="WAIVED">Под исключением (WAIVED)</option>
+            <option value="all">Все статусы</option>
+          </select>
+          <input id="filter-search" type="search" placeholder="Поиск по ID, CIS, серверу, рекомендации..." />
+          <button id="btn-apply-findings" class="btn btn-primary" type="button">Применить</button>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Сервер</th>
+                <th>Проверка / CIS</th>
+                <th>Критичность</th>
+                <th>Статус</th>
+                <th>Обнаружено и рекомендация по устранению</th>
+                <th>Действие</th>
+              </tr>
+            </thead>
+            <tbody id="findings-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: DRIFT -->
+    <section id="tab-drift" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Журнал изменений конфигураций (Configuration Drift)</h2>
+          <div class="filters inline">
+            <select id="drift-filter-type">
+              <option value="">Все типы изменений</option>
+              <option value="regressed">Ухудшение (Regressed)</option>
+              <option value="improved">Устранено (Improved)</option>
+              <option value="config_changed">Изменение значения</option>
+            </select>
+            <button id="btn-apply-drift" class="btn btn-secondary" type="button">Фильтр</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Время</th>
+                <th>Сервер</th>
+                <th>Проверка</th>
+                <th>Тип</th>
+                <th>Статус</th>
+                <th>Было → Стало</th>
+              </tr>
+            </thead>
+            <tbody id="drift-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: EXCEPTIONS -->
+    <section id="tab-exceptions" class="tab-panel">
+      <div class="grid-2-wide">
+        <div class="card">
+          <div class="card-head">
+            <h2>Временные исключения из политик ИБ</h2>
+            <div class="filters inline">
+              <select id="exc-filter-state">
+                <option value="">Все состояния</option>
+                <option value="active">Действующие</option>
+                <option value="expired">Просроченные</option>
+                <option value="revoked">Отозванные</option>
+              </select>
+              <button id="btn-apply-exc" class="btn btn-secondary" type="button">Показать</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>Область</th>
+                  <th>Проверка</th>
+                  <th>Причина / Тикет</th>
+                  <th>Согласовал</th>
+                  <th>Действует до</th>
+                  <th>Статус</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="exceptions-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Новое временное исключение</h2>
+          </div>
+          <form id="form-exception" class="form">
+            <label>
+              Сервер (пусто — глобально на все серверы)
+              <select id="exc-server"><option value="">Глобально (все серверы)</option></select>
+            </label>
+            <label>
+              ID проверки (например, SSH-04, FWL-01)
+              <input id="exc-check-id" type="text" required placeholder="SSH-04" />
+            </label>
+            <label>
+              Обоснование
+              <textarea id="exc-reason" rows="3" required placeholder="Временное исключение на период миграции legacy-клиентов..."></textarea>
+            </label>
+            <label>
+              Согласовал (ФИО / роль)
+              <input id="exc-approved-by" type="text" required placeholder="И. Петров (Security Lead)" />
+            </label>
+            <label>
+              Номер заявки / тикета
+              <input id="exc-ticket" type="text" placeholder="SEC-2026-412" />
+            </label>
+            <label>
+              Срок действия до (UTC)
+              <input id="exc-expires" type="datetime-local" required />
+            </label>
+            <button class="btn btn-primary" type="submit">Создать исключение</button>
+            <div id="exc-msg" class="form-msg"></div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: CIS CATALOG -->
+    <section id="tab-catalog" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Каталог проверок (на основе CIS Benchmarks)</h2>
+          <span class="muted" id="catalog-count-label"></span>
+        </div>
+        <p class="notice">
+          Проверки реализованы движком <code>linux-audit</code> и ориентированы на контрольные области CIS Ubuntu Linux 22.04/24.04 и техники MITRE ATT&amp;CK. Платформа не претендует на официальную сертификацию CIS.
+        </p>
+        <div class="filters">
+          <select id="cat-filter-sev">
+            <option value="">Любая критичность</option>
+            <option value="critical">Critical</option>
+            <option value="high">High</option>
+            <option value="medium">Medium</option>
+            <option value="low">Low</option>
+          </select>
+          <input id="cat-filter-search" type="search" placeholder="Поиск по ID, CIS, категории, названию..." />
+          <button id="btn-apply-cat" class="btn btn-secondary" type="button">Поиск</button>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr><th>ID</th><th>Категория</th><th>CIS</th><th>Критичность</th><th>Проверка и обоснование</th><th>MITRE</th></tr>
+            </thead>
+            <tbody id="catalog-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: INGEST / RUN -->
+    <section id="tab-ingest" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>Запустить встроенный аудит <code>linux-audit</code></h2>
+          </div>
+          <p class="muted">Выполняет реальный прогон проверок <code>linux_audit.engine.run_scan</code> и сразу сохраняет результат с расчётом дрейфа.</p>
+          <form id="form-run-scan" class="form">
+            <label>
+              Корневой путь (<code>/</code> или путь к фикстуре, например <code>tests/fixtures/hardened</code>)
+              <input id="run-root" type="text" value="tests/fixtures/hardened" required />
+            </label>
+            <label>
+              Имя сервера (опционально)
+              <input id="run-hostname" type="text" placeholder="srv-custom-01.prod" />
+            </label>
+            <div class="form-row">
+              <label>
+                Среда
+                <input id="run-env" type="text" value="production" />
+              </label>
+              <label>
+                Роль
+                <input id="run-role" type="text" value="linux-server" />
+              </label>
+            </div>
+            <button class="btn btn-primary" type="submit">Запустить проверку</button>
+            <div id="run-msg" class="form-msg"></div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Загрузить JSON-отчёт <code>linux-audit</code></h2>
+          </div>
+          <p class="muted">Загрузите файл, полученный командой <code>./linux-audit scan --json report.json</code>.</p>
+          <form id="form-ingest" class="form">
+            <label>
+              Файл JSON
+              <input id="ingest-file" type="file" accept=".json,application/json" required />
+            </label>
+            <div class="form-row">
+              <label>
+                Среда
+                <input id="ingest-env" type="text" value="production" />
+              </label>
+              <label>
+                Роль
+                <input id="ingest-role" type="text" value="linux-server" />
+              </label>
+            </div>
+            <button class="btn btn-primary" type="submit">Загрузить отчёт</button>
+            <div id="ingest-msg" class="form-msg"></div>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    Infrastructure Security Platform MVP · Поверх <code>linux-audit</code> · Данные рассчитываются из БД в реальном времени
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
