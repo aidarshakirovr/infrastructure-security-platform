@@ -129,19 +129,27 @@ def _latest_scan_per_server(
     """Возвращает последний скан для каждого сервера (с учётом фильтра data_source: all|real|demo)."""
     if server_ids is not None and not server_ids:
         return {}
-    stmt = select(Scan).options(selectinload(Scan.findings)).order_by(Scan.scanned_at.desc(), Scan.id.desc())
+    ranked = select(
+        Scan.id.label("scan_id"),
+        func.row_number().over(
+            partition_by=Scan.server_id,
+            order_by=(Scan.scanned_at.desc(), Scan.id.desc()),
+        ).label("position"),
+    )
     if server_ids is not None:
-        stmt = stmt.where(Scan.server_id.in_(server_ids))
-    if data_source == "real":
-        stmt = stmt.where(Scan.is_demo.is_(False))
-    elif data_source == "demo":
-        stmt = stmt.where(Scan.is_demo.is_(True))
-    scans = db.scalars(stmt).all()
-    latest: dict[int, Scan] = {}
-    for s in scans:
-        if s.server_id not in latest:
-            latest[s.server_id] = s
-    return latest
+        ranked = ranked.where(Scan.server_id.in_(server_ids))
+    if data_source in {"real", "demo"}:
+        ranked = ranked.where(Scan.is_demo.is_(data_source == "demo"))
+    rows = ranked.subquery()
+    stmt = (
+        select(Scan)
+        .join(rows, rows.c.scan_id == Scan.id)
+        .where(rows.c.position == 1)
+        .options(selectinload(Scan.findings))
+        .order_by(Scan.scanned_at.desc(), Scan.id.desc())
+    )
+    return {scan.server_id: scan for scan in db.scalars(stmt)}
+
 
 
 def get_server_summaries(

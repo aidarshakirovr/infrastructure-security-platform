@@ -1,5 +1,7 @@
 # Infrastructure Security Platform
 
+[Быстрый старт](#быстрый-старт) · [Демо](#демонстрационные-данные) · [Панель](docs/dashboard.png)
+
 [![CI](https://github.com/aidarshakirovr/infrastructure-security-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/aidarshakirovr/infrastructure-security-platform/actions/workflows/ci.yml)
 ![Version](https://img.shields.io/badge/version-1.2.0-blue)
 ![Python](https://img.shields.io/badge/python-3.12+-blue)
