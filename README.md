@@ -32,8 +32,8 @@ flowchart LR
 ```
 
 **Где проверяются права:**
-- Все изменяющие эндпоинты (`POST /api/v1/scans/ingest`, `POST /api/v1/scans/run`, `POST/PATCH/DELETE /api/v1/exceptions`) защищены зависимостью `require_api_token` (`X-API-Token` или `Authorization: Bearer`). В `APP_ENV=production` без заданного `ISP_API_TOKEN` запись заблокирована (`503`).
-- В `APP_ENV=production` все запросы (включая `GET`) требуют аутентификацию и проверку ролевых прав (RBAC / Keycloak OIDC / сервисный токен), кроме `/health`; в `development` локальный просмотр доступен для стенда.
+- Изменяющие API-эндпоинты (кроме входа `POST /api/v1/auth/login` и выхода `POST /api/v1/auth/logout`) используют зависимость `require_permission(..., is_write=True)`: она проверяет субъект, необходимое право RBAC и CSRF для сессионных запросов. Например, для `POST /api/v1/scans/ingest` требуется право `scans:ingest`, для `POST /api/v1/scans/run` — `scans:run`.
+- В `APP_ENV=production` (а также при включённых `AUTH_REQUIRED` или `OIDC_ENABLED`) защищённые API-запросы требуют аутентификацию и проверку разрешений. Поддерживаются сессии, OIDC Bearer, сервисные токены и настроенный bootstrap-токен. Отсутствующие или недействительные учётные данные приводят к `401`, недостаточные права — к `403`. Проверка состояния `/health` доступна отдельно. В режиме разработки локальный просмотр возможен для стенда.
 
 ---
 
@@ -189,35 +189,38 @@ APP_ENV=development DATABASE_URL=sqlite:///./isp_demo.db uvicorn isp_platform.ma
 
 ## Пример работы с API
 
-Загрузка отчёта `linux-audit` (`POST /api/v1/scans/ingest`):
+Загрузка сокращённого демонстрационного отчёта `linux-audit` (`POST /api/v1/scans/ingest`). Запускайте этот пример только на учебном стенде; флаг `is_demo` отделяет демонстрационные сканы от рабочих:
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8000/api/v1/scans/ingest \
   -H "Content-Type: application/json" \
   -H "X-API-Token: $ISP_API_TOKEN" \
   -d '{
-    "server": {"hostname": "app-01.prod", "environment": "production", "role": "app"},
+    "server": {"hostname": "lab-01.demo", "environment": "stage", "role": "app"},
+    "is_demo": true,
     "report": {
       "tool": "linux-audit",
       "version": "1.0.0",
-      "hostname": "app-01.prod",
+      "hostname": "lab-01.demo",
       "results": [{
-        "id": "SSH-01", "title": "PermitRootLogin", "category": "ssh",
-        "cis": "5.2.10", "cis_title": "Ensure SSH root login is disabled",
+        "id": "SSH-18", "title": "Вход root по SSH запрещён", "category": "ssh",
+        "cis": "5.1.20", "cis_title": "Ensure sshd PermitRootLogin is disabled",
         "severity": "critical", "status": "PASS",
-        "found": "PermitRootLogin no", "remediation": "Set PermitRootLogin no"
+        "found": "PermitRootLogin no", "remediation": "",
+        "mitre": ["T1078.001", "T1021.004"],
+        "mitre_names": ["Valid Accounts: Default Accounts", "Remote Services: SSH"]
       }]
     }
   }'
 ```
 
-Ожидаемый ответ (`HTTP 201 Created`):
+Пример сокращённого ответа (`HTTP 201 Created`) для одной успешной проверки. Идентификаторы зависят от состояния БД; полный формат ответа описан в OpenAPI:
 
 ```json
 {
   "id": 1,
   "server_id": 1,
-  "hostname": "app-01.prod",
+  "hostname": "lab-01.demo",
   "tool": "linux-audit",
   "version": "1.0.0",
   "raw_score": 100,
@@ -227,7 +230,8 @@ curl -sS -X POST http://127.0.0.1:8000/api/v1/scans/ingest \
   "fail_count": 0,
   "warn_count": 0,
   "skip_count": 0,
-  "waived_count": 0
+  "waived_count": 0,
+  "is_demo": true
 }
 ```
 
